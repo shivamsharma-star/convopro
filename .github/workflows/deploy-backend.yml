@@ -1,0 +1,131 @@
+name: Deploy Convo Backend
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - 'src/**'
+      - 'pom.xml'
+      - 'mvnw'
+      - '.mvn/**'
+      - '.github/workflows/deploy-backend.yml'
+    paths-ignore:
+      - 'convoflutter/**'
+      - '**.md'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-convo-backend
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout backend repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'maven'
+
+      - name: Build Spring Boot JAR
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -DskipTests clean package
+          ls -lh target/convo-0.0.1-SNAPSHOT.jar
+
+      - name: Prepare SSH key
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_SSH_PORT: ${{ secrets.VM_SSH_PORT }}
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          PORT="${VM_SSH_PORT:-22}"
+          ssh-keyscan -p "$PORT" -H "$VM_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Upload JAR to Oracle VM
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          VM_SSH_PORT: ${{ secrets.VM_SSH_PORT }}
+        run: |
+          set -euo pipefail
+          PORT="${VM_SSH_PORT:-22}"
+          scp -P "$PORT" -i ~/.ssh/id_rsa target/convo-0.0.1-SNAPSHOT.jar "${VM_USER}@${VM_HOST}:/opt/convo/convo.jar.new"
+
+      - name: Swap JAR, restart convo.service, and verify health
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          VM_SSH_PORT: ${{ secrets.VM_SSH_PORT }}
+        run: |
+          set -euo pipefail
+          PORT="${VM_SSH_PORT:-22}"
+          ssh -p "$PORT" -i ~/.ssh/id_rsa "${VM_USER}@${VM_HOST}" 'bash -s' <<'EOF'
+          set -euo pipefail
+
+          APP_DIR="/opt/convo"
+          NEW_JAR="${APP_DIR}/convo.jar.new"
+          CUR_JAR="${APP_DIR}/convo.jar"
+          PREV_JAR="${APP_DIR}/convo-previous.jar"
+
+          test -s "$NEW_JAR"
+          jar tf "$NEW_JAR" >/dev/null
+
+          if [ -f "$CUR_JAR" ]; then
+            cp -f "$CUR_JAR" "$PREV_JAR"
+          fi
+          mv -f "$NEW_JAR" "$CUR_JAR"
+          chmod 640 "$CUR_JAR"
+
+          sudo systemctl restart convo.service
+
+          # Load client headers from VM .env for authenticated loopback health check
+          set -a
+          source "${APP_DIR}/.env"
+          set +a
+
+          HEALTH_OK=0
+          for i in $(seq 1 30); do
+            STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+              -H "Origin: ${CONVO_ALLOWED_ORIGIN}" \
+              -H "X-Convo-App-Key: ${CONVO_APP_KEY}" \
+              "http://127.0.0.1:${SERVER_PORT:-8081}/actuator/health" || true)
+            if [ "$STATUS" = "200" ]; then
+              HEALTH_OK=1
+              echo "Convo health check passed (attempt ${i})."
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$HEALTH_OK" -ne 1 ]; then
+            echo "ERROR: Convo failed health check! Rolling back..."
+            sudo journalctl -u convo.service -n 50 --no-pager || true
+            if [ -f "$PREV_JAR" ]; then
+              cp -f "$PREV_JAR" "$CUR_JAR"
+              sudo systemctl restart convo.service || true
+            fi
+            exit 1
+          fi
+
+          echo "=== Service verification ==="
+          sudo systemctl is-active convo.service
+          sudo systemctl is-active softmax.service
+          EOF
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_rsa
