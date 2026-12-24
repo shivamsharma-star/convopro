@@ -95,7 +95,7 @@ jobs:
           set +a
 
           HEALTH_OK=0
-          for i in $(seq 1 30); do
+          for i in $(seq 1 75); do
             STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
               -H "Origin: ${CONVO_ALLOWED_ORIGIN}" \
               -H "X-Convo-App-Key: ${CONVO_APP_KEY}" \
