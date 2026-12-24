@@ -82,7 +82,7 @@ jobs:
           PREV_JAR="${APP_DIR}/convo-previous.jar"
 
           test -s "$NEW_JAR"
-          jar tf "$NEW_JAR" >/dev/null
+          python3 -m zipfile -t "$NEW_JAR" >/dev/null
 
           if [ -f "$CUR_JAR" ]; then
             cp -f "$CUR_JAR" "$PREV_JAR"
