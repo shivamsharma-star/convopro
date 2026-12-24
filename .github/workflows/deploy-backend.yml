@@ -11,9 +11,6 @@ on:
       - 'mvnw'
       - '.mvn/**'
       - '.github/workflows/deploy-backend.yml'
-    paths-ignore:
-      - 'convoflutter/**'
-      - '**.md'
   workflow_dispatch:
 
 concurrency:
