@@ -1,5 +1,6 @@
 package com.softmax.convo.model;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.persistence.*;
 import lombok.*;
 
@@ -32,7 +33,7 @@ public class User {
     @Column(columnDefinition = "TEXT")
     private String profilePhoto;
 
-    /** JSON array string of up to 5 Media Wallet DP URLs (Telegram-style gallery). */
+    /** JSON array string of up to 2 Media Wallet DP URLs. */
     @Column(columnDefinition = "TEXT")
     private String profilePhotosJson;
 
@@ -42,6 +43,10 @@ public class User {
 
     /** Privacy: when false, user will NOT appear in name/number search results. */
     private Boolean searchable = true;
+
+    /** Admin-controlled verification badge (blue tick). Never self-editable via API. */
+    @JsonProperty("isVerified")
+    private Boolean isVerified = false;
 
     private boolean profileCompleted = false;
 

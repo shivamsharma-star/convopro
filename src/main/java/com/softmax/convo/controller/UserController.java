@@ -18,7 +18,7 @@ public class UserController {
         this.userService = userService;
     }
 
-    // Create or update user profile (safe merge by email so DPs, bio & privacy update cleanly)
+    // Create or update user profile (safe merge by email; isVerified is strictly preserved)
     @PostMapping
     public User createUser(@RequestBody User incoming) {
         if (incoming.getEmail() != null && !incoming.getEmail().isBlank()) {
@@ -43,6 +43,7 @@ public class UserController {
                 if (incoming.getSearchable() != null) {
                     existing.setSearchable(incoming.getSearchable());
                 }
+                // SECURITY: Do not allow clients to self-verify via POST /users.
                 existing.setProfileCompleted(incoming.isProfileCompleted());
                 return userService.save(existing);
             }
@@ -50,6 +51,7 @@ public class UserController {
         if (incoming.getSearchable() == null) {
             incoming.setSearchable(true);
         }
+        incoming.setIsVerified(false);
         return userService.save(incoming);
     }
 
