@@ -32,9 +32,16 @@ public class User {
     @Column(columnDefinition = "TEXT")
     private String profilePhoto;
 
-    /** JSON array string of up to 5 Google Drive DP URLs (Telegram-style gallery). */
+    /** JSON array string of up to 5 Media Wallet DP URLs (Telegram-style gallery). */
     @Column(columnDefinition = "TEXT")
     private String profilePhotosJson;
+
+    /** Short user note / about line shown on profile. */
+    @Column(length = 280)
+    private String bio;
+
+    /** Privacy: when false, user will NOT appear in name/number search results. */
+    private Boolean searchable = true;
 
     private boolean profileCompleted = false;
 

@@ -18,7 +18,7 @@ public class UserController {
         this.userService = userService;
     }
 
-    // Create or update user profile (safe merge by email/id so profilePhoto & profilePhotosJson update cleanly)
+    // Create or update user profile (safe merge by email so DPs, bio & privacy update cleanly)
     @PostMapping
     public User createUser(@RequestBody User incoming) {
         if (incoming.getEmail() != null && !incoming.getEmail().isBlank()) {
@@ -37,9 +37,18 @@ public class UserController {
                 if (incoming.getProfilePhotosJson() != null) {
                     existing.setProfilePhotosJson(incoming.getProfilePhotosJson());
                 }
+                if (incoming.getBio() != null) {
+                    existing.setBio(incoming.getBio().trim());
+                }
+                if (incoming.getSearchable() != null) {
+                    existing.setSearchable(incoming.getSearchable());
+                }
                 existing.setProfileCompleted(incoming.isProfileCompleted());
                 return userService.save(existing);
             }
+        }
+        if (incoming.getSearchable() == null) {
+            incoming.setSearchable(true);
         }
         return userService.save(incoming);
     }
@@ -50,7 +59,7 @@ public class UserController {
         return userService.findByUsername(username).isEmpty();
     }
 
-    // Search users by keyword (username OR fullName)
+    // Search users by keyword (username OR fullName), honoring privacy `searchable` flag
     @GetMapping("/search")
     public List<User> searchUsers(@RequestParam String keyword) {
         return userService.searchUsers(keyword);
