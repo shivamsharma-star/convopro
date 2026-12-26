@@ -1,7 +1,7 @@
 package com.softmax.convo.service;
 
-import com.softmax.convo.model.UserLastSeen;
-import com.softmax.convo.repository.UserLastSeenRepository;
+import com.softmax.convo.repository.UserRepository;
+import jakarta.transaction.Transactional;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -9,14 +9,16 @@ import java.time.LocalDateTime;
 @Service
 public class LastSeenService {
 
-    private final UserLastSeenRepository repository;
+    private final UserRepository userRepository;
 
-    public LastSeenService(UserLastSeenRepository repository) {
-        this.repository = repository;
+    public LastSeenService(UserRepository userRepository) {
+        this.userRepository = userRepository;
     }
 
-    public void updateLastSeen(Long userId) {
-        UserLastSeen lastSeen = new UserLastSeen(userId, LocalDateTime.now());
-        repository.save(lastSeen);
+    @Transactional
+    public LocalDateTime updateLastSeen(Long userId) {
+        LocalDateTime now = LocalDateTime.now();
+        userRepository.updateLastSeenAt(userId, now);
+        return now;
     }
 }

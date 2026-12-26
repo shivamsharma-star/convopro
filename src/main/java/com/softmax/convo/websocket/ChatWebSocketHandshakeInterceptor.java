@@ -16,7 +16,9 @@ import java.util.regex.Pattern;
 @Component
 public class ChatWebSocketHandshakeInterceptor implements HandshakeInterceptor {
 
-    private static final Pattern USER_ID_QUERY = Pattern.compile("^userId=[1-9]\\d{0,18}$");
+    // Allows: userId=123 OR userId=123&mode=fg OR userId=123&mode=bg
+    private static final Pattern VALID_QUERY =
+            Pattern.compile("^userId=[1-9]\\d{0,18}(&mode=(fg|bg))?$");
 
     private final ConvoSecurityProperties securityProperties;
 
@@ -41,7 +43,7 @@ public class ChatWebSocketHandshakeInterceptor implements HandshakeInterceptor {
         }
 
         String query = request.getURI().getQuery();
-        if (query == null || !USER_ID_QUERY.matcher(query).matches()) {
+        if (query == null || !VALID_QUERY.matcher(query).matches()) {
             response.setStatusCode(HttpStatus.BAD_REQUEST);
             return false;
         }

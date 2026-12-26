@@ -5,19 +5,37 @@ import com.softmax.convo.model.TempMessageEntity;
 import com.softmax.convo.service.FcmService;
 import com.softmax.convo.service.LastSeenService;
 import com.softmax.convo.service.TempMessageService;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.*;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
 import java.time.LocalDateTime;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.*;
+import java.util.concurrent.*;
 
 @Component
 public class ChatWebSocketHandler extends TextWebSocketHandler {
 
+    private static final Logger log = LoggerFactory.getLogger(ChatWebSocketHandler.class);
+
+    /** Active foreground WebSocket sessions (one active socket per user). */
     private static final Map<Long, WebSocketSession> ONLINE_USERS =
             new ConcurrentHashMap<>();
+
+    /** Short-lived background FCM sync sessions (never evict foreground sessions). */
+    private static final Map<Long, WebSocketSession> BG_SESSIONS =
+            new ConcurrentHashMap<>();
+
+    /** Lightweight watchdog to trigger FCM fallback if a live WS frame goes un-ACKed. */
+    private final ScheduledExecutorService fcmFallbackScheduler =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "convo-fcm-ack-watchdog");
+                t.setDaemon(true);
+                return t;
+            });
 
     private final ObjectMapper mapper;
     private final TempMessageService tempService;
@@ -36,126 +54,172 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         this.fcmService = fcmService;
     }
 
+    @PreDestroy
+    public void shutdown() {
+        fcmFallbackScheduler.shutdownNow();
+    }
+
     // ================= CONNECT =================
     @Override
     public void afterConnectionEstablished(WebSocketSession session) {
-
         Long userId = extractUserIdSafe(session);
         if (userId == null) {
-            close(session);
+            closeQuietly(session, CloseStatus.BAD_DATA);
             return;
         }
 
-        ONLINE_USERS.put(userId, session);
+        boolean isBg = isBackgroundSession(session);
+        if (isBg) {
+            WebSocketSession prevBg = BG_SESSIONS.put(userId, session);
+            if (prevBg != null && prevBg != session && prevBg.isOpen()) {
+                closeQuietly(prevBg, CloseStatus.NORMAL);
+            }
+        } else {
+            WebSocketSession prev = ONLINE_USERS.put(userId, session);
+            if (prev != null && prev != session && prev.isOpen()) {
+                closeQuietly(prev, CloseStatus.NORMAL);
+            }
+        }
 
-        // OPTIONAL: tell others this user is online (presence)
-        // broadcastPresence(userId, true);
-
-        // replay guaranteed pending events
-        tempService.getForUser(userId).forEach(m -> send(session, m));
-        tempService.deleteForUser(userId);
+        // CRITICAL: Replay guaranteed pending events WITHOUT deleting them!
+        // Each event stays in temp_messages until the client explicitly sends
+        // ACK_EVENT (with eventId) or ACK_DELIVERED (with messageId).
+        replayPending(userId, session);
     }
 
     // ================= MESSAGE =================
     @Override
+    @SuppressWarnings("unchecked")
     protected void handleTextMessage(
             WebSocketSession session,
             TextMessage message
     ) throws Exception {
+        Long sessionUserId = extractUserIdSafe(session);
+        if (sessionUserId == null) {
+            closeQuietly(session, CloseStatus.BAD_DATA);
+            return;
+        }
 
-        WsPayload ws = mapper.readValue(message.getPayload(), WsPayload.class);
-        if (ws.getAction() == null || !(ws.getPayload() instanceof Map)) return;
+        WsPayload ws;
+        try {
+            ws = mapper.readValue(message.getPayload(), WsPayload.class);
+        } catch (Exception e) {
+            log.debug("Ignoring malformed WS frame from user {}", sessionUserId);
+            return;
+        }
 
-        WsActionType action = WsActionType.valueOf(ws.getAction());
-        Map<String, Object> payload = (Map<String, Object>) ws.getPayload();
+        if (ws.getAction() == null) return;
 
-        Long senderId = getLong(payload, "senderId");
+        WsActionType action;
+        try {
+            action = WsActionType.valueOf(ws.getAction());
+        } catch (IllegalArgumentException e) {
+            return;
+        }
+
+        // -------- Keepalive PING / PONG --------
+        if (action == WsActionType.PING) {
+            WsPayload pong = new WsPayload(
+                    WsActionType.PONG.name(),
+                    Map.of("ts", System.currentTimeMillis())
+            );
+            sendSafe(session, toJson(pong));
+            return;
+        }
+        if (action == WsActionType.PONG) {
+            return;
+        }
+
+        // -------- Explicit Replay Request --------
+        if (action == WsActionType.SYNC_PENDING) {
+            replayPending(sessionUserId, session);
+            return;
+        }
+
+        if (!(ws.getPayload() instanceof Map)) return;
+        Map<String, Object> rawPayload = (Map<String, Object>) ws.getPayload();
+        Map<String, Object> payload = new HashMap<>(rawPayload);
+
+        // -------- Explicit Guaranteed-Event ACK (deletes from temp_messages) --------
+        if (action == WsActionType.ACK_EVENT) {
+            String eventId = getString(payload, "eventId");
+            String messageId = getString(payload, "messageId");
+            if (eventId != null && !eventId.isBlank()) {
+                tempService.acknowledgeEvent(sessionUserId, eventId);
+            } else if (messageId != null && !messageId.isBlank()) {
+                tempService.acknowledgeNewMessageDelivered(sessionUserId, messageId);
+            }
+            return;
+        }
+
         Long receiverId = getLong(payload, "receiverId");
-
-        WebSocketSession receiver =
-                receiverId != null ? ONLINE_USERS.get(receiverId) : null;
-
-        boolean receiverOnline =
-                receiver != null && receiver.isOpen();
+        WebSocketSession receiver = receiverId != null ? ONLINE_USERS.get(receiverId) : null;
+        boolean receiverOnline = receiver != null && receiver.isOpen();
 
         // ================= PRESENCE EVENTS =================
-        // if you want client to update online/offline UI
         if (action == WsActionType.USER_ONLINE || action == WsActionType.USER_OFFLINE) {
             if (receiverOnline) {
-                send(receiver, ws);
-            } else {
-                // no temp store for presence
+                sendSafe(receiver, toJson(ws));
             }
             return;
         }
 
         // ================= CALLING EVENTS =================
-        // WebRTC signaling should be realtime (WS preferred)
-        // If WS not connected -> FCM should wake app (callId based)
-//        if (isCallAction(action)) {
-//
-//            if (receiverOnline) {
-//                send(receiver, ws);
-//            }
-//
-//            // No temp store for call signaling
-//            // FCM fallback should be done (especially for CALL_OFFER)
-//            fcmService.sendIfRequired(action, payload, receiverOnline);
-//            return;
-//        }
         if (isCallAction(action)) {
+            if (action == WsActionType.CALL_MISSED) {
+                // Guaranteed missed-call notification (persist-before-deliver).
+                persistAndDeliver(ws, payload, receiverId, receiver, receiverOnline, true);
+                return;
+            }
 
             if (receiverOnline) {
-                send(receiver, ws);
-            } else {
-                // ✅ ONLY missed call should be stored (guaranteed)
-                if (action == WsActionType.CALL_MISSED) {
-                    saveToTemp(ws, payload);
+                boolean sent = sendSafe(receiver, toJson(ws));
+                if (!sent) {
+                    evictBrokenSession(receiverId, receiver);
+                    receiverOnline = false;
                 }
             }
 
-            // FCM fallback (especially CALL_OFFER)
+            // FCM fallback (always wake callee for CALL_OFFER if WS isn't healthy/open)
             fcmService.sendIfRequired(action, payload, receiverOnline);
             return;
         }
 
-
-        // ================= LIVE EVENTS =================
-        if (action == WsActionType.TYPING
-                || action == WsActionType.LIVE_REACTION) {
-
+        // ================= LIVE EVENTS (ephemeral) =================
+        if (action == WsActionType.TYPING || action == WsActionType.LIVE_REACTION) {
             if (receiverOnline) {
-                send(receiver, ws);
-            }
-
-            // silent FCM (your design)
-            fcmService.sendIfRequired(action, payload, receiverOnline);
-            return;
-        }
-
-        // ================= ACK EVENTS =================
-        if (action == WsActionType.ACK_DELIVERED
-                || action == WsActionType.ACK_SEEN) {
-
-            if (receiverOnline) {
-                send(receiver, ws);
-            } else {
-                saveToTemp(ws, payload);
+                if (!sendSafe(receiver, toJson(ws))) {
+                    evictBrokenSession(receiverId, receiver);
+                }
             }
             return;
         }
 
-        // ================= GUARANTEED EVENTS =================
+        // ================= ACK_DELIVERED / ACK_SEEN =================
+        if (action == WsActionType.ACK_DELIVERED || action == WsActionType.ACK_SEEN) {
+            String messageId = getString(payload, "messageId");
+            String ackedEventId = getString(payload, "eventId");
+
+            // Confirm receipt for the acknowledging user FIRST so their pending row is cleared.
+            if (action == WsActionType.ACK_DELIVERED) {
+                if (ackedEventId != null && !ackedEventId.isBlank()) {
+                    tempService.acknowledgeEvent(sessionUserId, ackedEventId);
+                }
+                if (messageId != null && !messageId.isBlank()) {
+                    tempService.acknowledgeNewMessageDelivered(sessionUserId, messageId);
+                }
+            }
+
+            // Forward the ACK reliably to the original sender (persisted until sender sends ACK_EVENT).
+            payload.remove("eventId"); // assign fresh eventId for the forwarded ACK envelope
+            ws.setPayload(payload);
+            persistAndDeliver(ws, payload, receiverId, receiver, receiverOnline, false);
+            return;
+        }
+
+        // ================= GUARANTEED CHAT EVENTS =================
         // NEW_MESSAGE, EDIT_MESSAGE, DELETE_MESSAGE, DELETE_CHAT, REACTION
-
-        if (receiverOnline) {
-            send(receiver, ws);
-        } else {
-            saveToTemp(ws, payload);
-        }
-
-        // FCM fallback (offline handled internally)
-        fcmService.sendIfRequired(action, payload, receiverOnline);
+        persistAndDeliver(ws, payload, receiverId, receiver, receiverOnline, true);
     }
 
     // ================= DISCONNECT =================
@@ -165,33 +229,130 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             CloseStatus status
     ) {
         Long userId = extractUserIdSafe(session);
-        if (userId != null) {
-            ONLINE_USERS.remove(userId);
-            lastSeenService.updateLastSeen(userId);
+        if (userId == null) return;
 
-            // OPTIONAL: tell others this user is offline (presence)
-            // broadcastPresence(userId, false);
+        if (isBackgroundSession(session)) {
+            BG_SESSIONS.remove(userId, session);
+            return;
+        }
+
+        // Atomic remove: only update last_seen if this exact session was the active one.
+        boolean removed = ONLINE_USERS.remove(userId, session);
+        if (removed) {
+            lastSeenService.updateLastSeen(userId);
         }
     }
 
-    // ================= TEMP STORAGE =================
+    @Override
+    public void handleTransportError(WebSocketSession session, Throwable exception) {
+        Long userId = extractUserIdSafe(session);
+        if (userId != null) {
+            if (isBackgroundSession(session)) {
+                BG_SESSIONS.remove(userId, session);
+            } else if (ONLINE_USERS.remove(userId, session)) {
+                lastSeenService.updateLastSeen(userId);
+            }
+        }
+        closeQuietly(session, CloseStatus.SERVER_ERROR);
+    }
 
-    private void saveToTemp(WsPayload ws, Map<String, Object> payload) {
+    // ================= GUARANTEED STORE-AND-FORWARD =================
 
+    private void persistAndDeliver(
+            WsPayload ws,
+            Map<String, Object> payload,
+            Long receiverId,
+            WebSocketSession receiver,
+            boolean receiverOnline,
+            boolean allowFcm
+    ) {
         Long senderId = getLong(payload, "senderId");
-        Long receiverId = getLong(payload, "receiverId");
-
         if (senderId == null || receiverId == null) return;
 
+        String existingEventId = getString(payload, "eventId");
+        String eventId = (existingEventId != null && !existingEventId.isBlank())
+                ? existingEventId
+                : UUID.randomUUID().toString();
+        payload.put("eventId", eventId);
+        ws.setPayload(payload);
+
+        String messageId = getString(payload, "messageId");
+        String json = toJson(ws);
+
         TempMessageEntity entity = new TempMessageEntity();
+        entity.setEventId(eventId);
         entity.setAction(ws.getAction());
-        entity.setMessageId(getString(payload, "messageId"));
+        entity.setMessageId(messageId);
         entity.setSenderId(senderId);
         entity.setReceiverId(receiverId);
-        entity.setPayloadJson(toJson(ws));
+        entity.setPayloadJson(json);
         entity.setCreatedAt(LocalDateTime.now());
 
-        tempService.save(entity);
+        // 1. PERSIST FIRST (zero-loss guarantee)
+        TempMessageEntity stored = tempService.saveOrGetExisting(entity);
+        String storedEventId = stored.getEventId();
+        String storedJson = stored.getPayloadJson();
+
+        // 2. Try live foreground WS delivery (never delete until client ACKs!)
+        boolean deliveredToSocket = false;
+        if (receiverOnline && receiver != null) {
+            deliveredToSocket = sendSafe(receiver, storedJson);
+            if (deliveredToSocket) {
+                tempService.markAttempted(stored.getId());
+            } else {
+                evictBrokenSession(receiverId, receiver);
+            }
+        }
+
+        if (!allowFcm) return;
+
+        WsActionType action = WsActionType.valueOf(ws.getAction());
+        Map<String, Object> fcmPayload = new HashMap<>(payload);
+        fcmPayload.put("eventId", storedEventId);
+
+        if (!deliveredToSocket) {
+            // Receiver WS is not connected — send FCM to wake background sync / notify.
+            // DB record stays intact until mobile connects WS and sends ACK_EVENT!
+            fcmService.sendIfRequired(action, fcmPayload, false);
+        } else if (action == WsActionType.NEW_MESSAGE) {
+            // Watchdog for half-open/zombie mobile sockets:
+            // If the client hasn't ACKed within 3s, fire FCM wake-up automatically!
+            fcmFallbackScheduler.schedule(() -> {
+                try {
+                    if (tempService.isEventPending(receiverId, storedEventId)) {
+                        log.debug(
+                                "Unacked NEW_MESSAGE {} for user {} after 3s — sending FCM wake-up",
+                                storedEventId,
+                                receiverId
+                        );
+                        fcmService.sendIfRequired(action, fcmPayload, false);
+                    }
+                } catch (Exception e) {
+                    log.debug("FCM fallback check error: {}", e.getMessage());
+                }
+            }, 3, TimeUnit.SECONDS);
+        }
+    }
+
+    private void replayPending(Long userId, WebSocketSession session) {
+        List<TempMessageEntity> pending = tempService.getPendingForUser(userId);
+        if (pending.isEmpty()) return;
+
+        for (TempMessageEntity m : pending) {
+            if (!session.isOpen()) break;
+            if (sendSafe(session, m.getPayloadJson())) {
+                tempService.markAttempted(m.getId());
+            } else {
+                break;
+            }
+        }
+    }
+
+    private void evictBrokenSession(Long userId, WebSocketSession session) {
+        if (userId != null && ONLINE_USERS.remove(userId, session)) {
+            lastSeenService.updateLastSeen(userId);
+        }
+        closeQuietly(session, CloseStatus.GOING_AWAY);
     }
 
     // ================= CALL HELPERS =================
@@ -208,33 +369,20 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
                 || action == WsActionType.CALL_BUSY;
     }
 
-    // OPTIONAL presence broadcast (only if you want)
-    // private void broadcastPresence(Long userId, boolean online) {
-    //     WsPayload p = new WsPayload();
-    //     p.setAction(online ? WsActionType.USER_ONLINE.name() : WsActionType.USER_OFFLINE.name());
-    //     p.setPayload(Map.of("userId", userId, "online", online));
-    //
-    //     ONLINE_USERS.forEach((uid, sess) -> {
-    //         if (!uid.equals(userId) && sess != null && sess.isOpen()) {
-    //             send(sess, p);
-    //         }
-    //     });
-    // }
+    // ================= THREAD-SAFE SEND HELPERS =================
 
-    // ================= HELPERS =================
-
-    private void send(WebSocketSession session, WsPayload ws) {
+    private boolean sendSafe(WebSocketSession session, String json) {
+        if (session == null || !session.isOpen() || json == null) return false;
         try {
-            session.sendMessage(
-                    new TextMessage(mapper.writeValueAsString(ws))
-            );
-        } catch (Exception ignored) {}
-    }
-
-    private void send(WebSocketSession session, TempMessageEntity m) {
-        try {
-            session.sendMessage(new TextMessage(m.getPayloadJson()));
-        } catch (Exception ignored) {}
+            synchronized (session) {
+                if (!session.isOpen()) return false;
+                session.sendMessage(new TextMessage(json));
+            }
+            return true;
+        } catch (Exception e) {
+            log.debug("WS send failed: {}", e.getMessage());
+            return false;
+        }
     }
 
     private String toJson(WsPayload ws) {
@@ -248,17 +396,38 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     private Long extractUserIdSafe(WebSocketSession session) {
         try {
             if (session.getUri() == null) return null;
-            String q = session.getUri().getQuery(); // userId=1
-            if (q == null || !q.startsWith("userId=")) return null;
-            return Long.parseLong(q.split("=")[1]);
+            String q = session.getUri().getQuery();
+            if (q == null) return null;
+            for (String param : q.split("&")) {
+                if (param.startsWith("userId=")) {
+                    return Long.parseLong(param.substring("userId=".length()));
+                }
+            }
+            return null;
         } catch (Exception e) {
             return null;
         }
     }
 
-    private void close(WebSocketSession s) {
+    private boolean isBackgroundSession(WebSocketSession session) {
         try {
-            s.close(CloseStatus.BAD_DATA);
+            if (session.getUri() == null) return false;
+            String q = session.getUri().getQuery();
+            if (q == null) return false;
+            for (String param : q.split("&")) {
+                if (param.equals("mode=bg")) return true;
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void closeQuietly(WebSocketSession s, CloseStatus status) {
+        try {
+            if (s != null && s.isOpen()) {
+                s.close(status);
+            }
         } catch (Exception ignored) {}
     }
 
@@ -266,7 +435,12 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
 
     private Long getLong(Map<String, Object> map, String key) {
         Object v = map.get(key);
-        return v == null ? null : Long.valueOf(v.toString());
+        if (v == null) return null;
+        try {
+            return Long.valueOf(v.toString());
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private String getString(Map<String, Object> map, String key) {
@@ -274,463 +448,3 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         return v == null ? null : v.toString();
     }
 }
-
-
-
-
-//package com.softmax.convo.websocket;
-//
-//import com.fasterxml.jackson.databind.ObjectMapper;
-//import com.softmax.convo.model.TempMessageEntity;
-//import com.softmax.convo.service.FcmService;
-//import com.softmax.convo.service.LastSeenService;
-//import com.softmax.convo.service.TempMessageService;
-//import org.springframework.stereotype.Component;
-//import org.springframework.web.socket.*;
-//import org.springframework.web.socket.handler.TextWebSocketHandler;
-//
-//import java.time.LocalDateTime;
-//import java.util.Map;
-//import java.util.concurrent.ConcurrentHashMap;
-//
-//@Component
-//public class ChatWebSocketHandler extends TextWebSocketHandler {
-//
-//    private static final Map<Long, WebSocketSession> ONLINE_USERS =
-//            new ConcurrentHashMap<>();
-//
-//    private final ObjectMapper mapper;
-//    private final TempMessageService tempService;
-//    private final LastSeenService lastSeenService;
-//    private final FcmService fcmService;
-//
-//    public ChatWebSocketHandler(
-//            ObjectMapper mapper,
-//            TempMessageService tempService,
-//            LastSeenService lastSeenService,
-//            FcmService fcmService
-//    ) {
-//        this.mapper = mapper;
-//        this.tempService = tempService;
-//        this.lastSeenService = lastSeenService;
-//        this.fcmService = fcmService;
-//    }
-//
-//    // ================= CONNECT =================
-//    @Override
-//    public void afterConnectionEstablished(WebSocketSession session) {
-//
-//        Long userId = extractUserIdSafe(session);
-//        if (userId == null) {
-//            close(session);
-//            return;
-//        }
-//
-//        ONLINE_USERS.put(userId, session);
-//
-//        // replay guaranteed pending events
-//        tempService.getForUser(userId).forEach(m -> send(session, m));
-//        tempService.deleteForUser(userId);
-//    }
-//
-//    // ================= MESSAGE =================
-//    @Override
-//    protected void handleTextMessage(
-//            WebSocketSession session,
-//            TextMessage message
-//    ) throws Exception {
-//
-//        WsPayload ws = mapper.readValue(message.getPayload(), WsPayload.class);
-//        if (ws.getAction() == null || !(ws.getPayload() instanceof Map)) return;
-//
-//        WsActionType action = WsActionType.valueOf(ws.getAction());
-//        Map<String, Object> payload = (Map<String, Object>) ws.getPayload();
-//
-//        Long senderId = getLong(payload, "senderId");
-//        Long receiverId = getLong(payload, "receiverId");
-//
-//        WebSocketSession receiver =
-//                receiverId != null ? ONLINE_USERS.get(receiverId) : null;
-//
-//        boolean receiverOnline =
-//                receiver != null && receiver.isOpen();
-//
-//        // ================= LIVE EVENTS =================
-//        if (action == WsActionType.TYPING
-//                || action == WsActionType.LIVE_REACTION) {
-//
-//            if (receiverOnline) {
-//                send(receiver, ws);
-//            }
-//
-//            // silent FCM (your design)
-//            fcmService.sendIfRequired(action, payload, receiverOnline);
-//            return;
-//        }
-//
-//        // ================= ACK EVENTS =================
-//        if (action == WsActionType.ACK_DELIVERED
-//                || action == WsActionType.ACK_SEEN) {
-//
-//            if (receiverOnline) {
-//                send(receiver, ws);
-//            } else {
-//                saveToTemp(ws, payload);
-//            }
-//            return;
-//        }
-//
-//        // ================= GUARANTEED EVENTS =================
-//        // NEW_MESSAGE, EDIT_MESSAGE, DELETE_MESSAGE, DELETE_CHAT, REACTION
-//
-//        if (receiverOnline) {
-//            send(receiver, ws);
-//        } else {
-//            saveToTemp(ws, payload);
-//        }
-//
-//        // FCM fallback (offline handled internally)
-//        fcmService.sendIfRequired(action, payload, receiverOnline);
-//    }
-//
-//    // ================= DISCONNECT =================
-//    @Override
-//    public void afterConnectionClosed(
-//            WebSocketSession session,
-//            CloseStatus status
-//    ) {
-//        Long userId = extractUserIdSafe(session);
-//        if (userId != null) {
-//            ONLINE_USERS.remove(userId);
-//            lastSeenService.updateLastSeen(userId);
-//        }
-//    }
-//
-//    // ================= TEMP STORAGE =================
-//
-//    private void saveToTemp(WsPayload ws, Map<String, Object> payload) {
-//
-//        Long senderId = getLong(payload, "senderId");
-//        Long receiverId = getLong(payload, "receiverId");
-//
-//        if (senderId == null || receiverId == null) return;
-//
-//        TempMessageEntity entity = new TempMessageEntity();
-//        entity.setAction(ws.getAction());
-//        entity.setMessageId(getString(payload, "messageId"));
-//        entity.setSenderId(senderId);
-//        entity.setReceiverId(receiverId);
-//        entity.setPayloadJson(toJson(ws));
-//        entity.setCreatedAt(LocalDateTime.now());
-//
-//        tempService.save(entity);
-//    }
-//
-//    // ================= HELPERS =================
-//
-//    private void send(WebSocketSession session, WsPayload ws) {
-//        try {
-//            session.sendMessage(
-//                    new TextMessage(mapper.writeValueAsString(ws))
-//            );
-//        } catch (Exception ignored) {}
-//    }
-//
-//    private void send(WebSocketSession session, TempMessageEntity m) {
-//        try {
-//            session.sendMessage(new TextMessage(m.getPayloadJson()));
-//        } catch (Exception ignored) {}
-//    }
-//
-//    private String toJson(WsPayload ws) {
-//        try {
-//            return mapper.writeValueAsString(ws);
-//        } catch (Exception e) {
-//            return "{}";
-//        }
-//    }
-//
-//    private Long extractUserIdSafe(WebSocketSession session) {
-//        try {
-//            if (session.getUri() == null) return null;
-//            String q = session.getUri().getQuery(); // userId=1
-//            if (q == null || !q.startsWith("userId=")) return null;
-//            return Long.parseLong(q.split("=")[1]);
-//        } catch (Exception e) {
-//            return null;
-//        }
-//    }
-//
-//    private void close(WebSocketSession s) {
-//        try {
-//            s.close(CloseStatus.BAD_DATA);
-//        } catch (Exception ignored) {}
-//    }
-//
-//    // ===== SAFE MAP GETTERS =====
-//
-//    private Long getLong(Map<String, Object> map, String key) {
-//        Object v = map.get(key);
-//        return v == null ? null : Long.valueOf(v.toString());
-//    }
-//
-//    private String getString(Map<String, Object> map, String key) {
-//        Object v = map.get(key);
-//        return v == null ? null : v.toString();
-//    }
-//}
-//
-//
-//
-//
-//
-////package com.softmax.convo.websocket;
-////
-////import com.fasterxml.jackson.databind.ObjectMapper;
-////import com.softmax.convo.model.TempMessageEntity;
-////import com.softmax.convo.service.FcmService;
-////import com.softmax.convo.service.LastSeenService;
-////import com.softmax.convo.service.TempMessageService;
-////import org.springframework.stereotype.Component;
-////import org.springframework.web.socket.*;
-////import org.springframework.web.socket.handler.TextWebSocketHandler;
-////
-////import java.time.LocalDateTime;
-////import java.util.Map;
-////import java.util.concurrent.ConcurrentHashMap;
-////
-////@Component
-////public class ChatWebSocketHandler extends TextWebSocketHandler {
-////
-////    private static final Map<Long, WebSocketSession> ONLINE_USERS =
-////            new ConcurrentHashMap<>();
-////
-////    private final ObjectMapper mapper;
-////    private final TempMessageService tempService;
-////    private final LastSeenService lastSeenService;
-////    private final FcmService fcmService;
-////
-////    public ChatWebSocketHandler(
-////            ObjectMapper mapper,
-////            TempMessageService tempService,
-////            LastSeenService lastSeenService,
-////            FcmService fcmService
-////    ) {
-////        this.mapper = mapper;
-////        this.tempService = tempService;
-////        this.lastSeenService = lastSeenService;
-////        this.fcmService = fcmService;
-////    }
-////
-////    // ================= CONNECT =================
-////    @Override
-////    public void afterConnectionEstablished(WebSocketSession session) {
-////        Long userId = extractUserId(session);
-////        ONLINE_USERS.put(userId, session);
-////
-////        // replay pending guaranteed events
-////        tempService.getForUser(userId).forEach(m -> send(session, m));
-////        tempService.deleteForUser(userId);
-////    }
-////
-////    // ================= MESSAGE =================
-////    @Override
-////    protected void handleTextMessage(WebSocketSession session,
-////                                     TextMessage message) throws Exception {
-////
-////        WsPayload ws = mapper.readValue(message.getPayload(), WsPayload.class);
-////        WsActionType action = WsActionType.valueOf(ws.getAction());
-////
-////        if (!(ws.getPayload() instanceof Map)) return;
-////
-////        Map<String, Object> payload = (Map<String, Object>) ws.getPayload();
-////
-////        Long senderId =
-////                Long.valueOf(payload.get("senderId").toString());
-////        Long receiverId =
-////                Long.valueOf(payload.get("receiverId").toString());
-////
-////        WebSocketSession receiver = ONLINE_USERS.get(receiverId);
-////        boolean receiverOnline = receiver != null && receiver.isOpen();
-////
-////        // ================= LIVE EVENTS =================
-////        if (action == WsActionType.TYPING
-////                || action == WsActionType.LIVE_REACTION) {
-////
-////            if (receiverOnline) {
-////                receiver.sendMessage(
-////                        new TextMessage(mapper.writeValueAsString(ws))
-////                );
-////            }
-////
-////            // silent FCM (always)
-////            fcmService.sendIfRequired(action, payload, receiverOnline);
-////            return;
-////        }
-////
-////        // ================= ACK EVENTS =================
-////        if (action == WsActionType.ACK_DELIVERED
-////                || action == WsActionType.ACK_SEEN) {
-////
-////            if (receiverOnline) {
-////                receiver.sendMessage(
-////                        new TextMessage(mapper.writeValueAsString(ws))
-////                );
-////            } else {
-////                saveToTemp(ws, payload);
-////            }
-////            return;
-////        }
-////
-////        // ================= GUARANTEED EVENTS =================
-////        // NEW_MESSAGE, EDIT_MESSAGE, DELETE_MESSAGE, DELETE_CHAT, REACTION
-////        if (receiverOnline) {
-////            receiver.sendMessage(
-////                    new TextMessage(mapper.writeValueAsString(ws))
-////            );
-////        } else {
-////            saveToTemp(ws, payload);
-////        }
-////
-////        // FCM decision (offline / silent handled inside)
-////        fcmService.sendIfRequired(action, payload, receiverOnline);
-////    }
-////
-////    // ================= DISCONNECT =================
-////    @Override
-////    public void afterConnectionClosed(WebSocketSession session,
-////                                      CloseStatus status) {
-////        Long userId = extractUserId(session);
-////        ONLINE_USERS.remove(userId);
-////        lastSeenService.updateLastSeen(userId);
-////    }
-////
-////    // ================= HELPERS =================
-////
-////    private void saveToTemp(WsPayload ws, Map<String, Object> payload) {
-////        TempMessageEntity entity = new TempMessageEntity();
-////        entity.setAction(ws.getAction());
-////        entity.setMessageId((String) payload.get("messageId"));
-////        entity.setSenderId(Long.valueOf(payload.get("senderId").toString()));
-////        entity.setReceiverId(Long.valueOf(payload.get("receiverId").toString()));
-////        entity.setPayloadJson(safeJson(ws));
-////        entity.setCreatedAt(LocalDateTime.now());
-////        tempService.save(entity);
-////    }
-////
-////    private String safeJson(WsPayload ws) {
-////        try {
-////            return mapper.writeValueAsString(ws);
-////        } catch (Exception e) {
-////            return "{}";
-////        }
-////    }
-////
-////    private Long extractUserId(WebSocketSession session) {
-////        String q = session.getUri().getQuery(); // userId=1
-////        return Long.parseLong(q.split("=")[1]);
-////    }
-////
-////    private void send(WebSocketSession s, TempMessageEntity m) {
-////        try {
-////            s.sendMessage(new TextMessage(m.getPayloadJson()));
-////        } catch (Exception ignored) {}
-////    }
-////}
-////
-////
-////
-////
-//////package com.softmax.convo.websocket;
-//////
-//////import com.fasterxml.jackson.databind.ObjectMapper;
-//////import com.softmax.convo.model.TempMessageEntity;
-//////import com.softmax.convo.service.LastSeenService;
-//////import com.softmax.convo.service.TempMessageService;
-//////import org.springframework.stereotype.Component;
-//////import org.springframework.web.socket.*;
-//////import org.springframework.web.socket.handler.TextWebSocketHandler;
-//////
-//////import java.time.LocalDateTime;
-//////import java.util.Map;
-//////import java.util.concurrent.ConcurrentHashMap;
-//////
-//////@Component
-//////public class ChatWebSocketHandler extends TextWebSocketHandler {
-//////
-//////    private static final Map<Long, WebSocketSession> ONLINE_USERS =
-//////            new ConcurrentHashMap<>();
-//////
-//////    private final ObjectMapper mapper;
-//////    private final TempMessageService tempService;
-//////    private final LastSeenService lastSeenService;
-//////
-//////    public ChatWebSocketHandler(
-//////            ObjectMapper mapper,
-//////            TempMessageService tempService,
-//////            LastSeenService lastSeenService
-//////    ) {
-//////        this.mapper = mapper;
-//////        this.tempService = tempService;
-//////        this.lastSeenService = lastSeenService;
-//////    }
-//////
-//////    // ================= CONNECT =================
-//////    @Override
-//////    public void afterConnectionEstablished(WebSocketSession session) {
-//////        Long userId = extractUserId(session);
-//////        ONLINE_USERS.put(userId, session);
-//////
-//////        tempService.getForUser(userId).forEach(m -> send(session, m));
-//////        tempService.deleteForUser(userId);
-//////    }
-//////
-//////    // ================= MESSAGE =================
-//////    @Override
-//////    protected void handleTextMessage(WebSocketSession session,
-//////                                     TextMessage message) throws Exception {
-//////
-//////        WsPayload ws = mapper.readValue(message.getPayload(), WsPayload.class);
-//////        Map payload = mapper.convertValue(ws.getPayload(), Map.class);
-//////
-//////        TempMessageEntity entity = new TempMessageEntity();
-//////        entity.setAction(ws.getAction());
-//////        entity.setMessageId((String) payload.get("messageId"));
-//////        entity.setSenderId(Long.valueOf(payload.get("senderId").toString()));
-//////        entity.setReceiverId(Long.valueOf(payload.get("receiverId").toString()));
-//////        entity.setPayloadJson(mapper.writeValueAsString(payload));
-//////        entity.setCreatedAt(LocalDateTime.now());
-//////
-//////        WebSocketSession receiver =
-//////                ONLINE_USERS.get(entity.getReceiverId());
-//////
-//////        if (receiver != null && receiver.isOpen()) {
-//////            receiver.sendMessage(
-//////                    new TextMessage(mapper.writeValueAsString(ws))
-//////            );
-//////        } else {
-//////            tempService.save(entity);
-//////        }
-//////    }
-//////
-//////    // ================= DISCONNECT =================
-//////    @Override
-//////    public void afterConnectionClosed(WebSocketSession session,
-//////                                      CloseStatus status) {
-//////        Long userId = extractUserId(session);
-//////        ONLINE_USERS.remove(userId);
-//////        lastSeenService.updateLastSeen(userId);
-//////    }
-//////
-//////    // ================= UTILS =================
-//////    private Long extractUserId(WebSocketSession session) {
-//////        String q = session.getUri().getQuery(); // userId=1
-//////        return Long.parseLong(q.split("=")[1]);
-//////    }
-//////
-//////    private void send(WebSocketSession s, TempMessageEntity m) {
-//////        try {
-//////            s.sendMessage(new TextMessage(m.getPayloadJson()));
-//////        } catch (Exception ignored) {}
-//////    }
-//////}

@@ -3,6 +3,7 @@ package com.softmax.convo.model;
 import jakarta.persistence.*;
 import lombok.*;
 
+import java.time.LocalDateTime;
 import java.util.UUID;
 
 @Entity
@@ -31,4 +32,6 @@ public class User {
     private String profilePhoto;
 
     private boolean profileCompleted = false;
+
+    private LocalDateTime lastSeenAt;
 }
