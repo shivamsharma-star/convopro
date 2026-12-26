@@ -411,6 +411,8 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
 
     private boolean isBackgroundSession(WebSocketSession session) {
         try {
+            Object attrMode = session.getAttributes().get("sessionMode");
+            if ("bg".equals(attrMode)) return true;
             if (session.getUri() == null) return false;
             String q = session.getUri().getQuery();
             if (q == null) return false;

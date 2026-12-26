@@ -48,6 +48,15 @@ public class ChatWebSocketHandshakeInterceptor implements HandshakeInterceptor {
             return false;
         }
 
+        // Support session mode via header (works behind strict Nginx query regex)
+        // or optional query param (&mode=fg|bg).
+        String mode = "fg";
+        String modeHeader = request.getHeaders().getFirst("X-Convo-Session-Mode");
+        if ("bg".equalsIgnoreCase(modeHeader) || query.contains("mode=bg")) {
+            mode = "bg";
+        }
+        attributes.put("sessionMode", mode);
+
         return true;
     }
 
