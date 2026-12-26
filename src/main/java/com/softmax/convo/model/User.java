@@ -29,7 +29,12 @@ public class User {
 
     private String fullName;
 
+    @Column(columnDefinition = "TEXT")
     private String profilePhoto;
+
+    /** JSON array string of up to 5 Google Drive DP URLs (Telegram-style gallery). */
+    @Column(columnDefinition = "TEXT")
+    private String profilePhotosJson;
 
     private boolean profileCompleted = false;
 
