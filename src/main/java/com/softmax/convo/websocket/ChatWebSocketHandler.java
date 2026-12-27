@@ -510,7 +510,8 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
 
             if (!deliveredToSocket) {
                 fcmService.sendIfRequired(action, fcmPayload, false);
-            } else if (action == WsActionType.GROUP_MESSAGE) {
+            } else if (action == WsActionType.GROUP_MESSAGE
+                    || action == WsActionType.GROUP_SCREENSHOT_TAKEN) {
                 fcmFallbackScheduler.schedule(() -> {
                     try {
                         if (tempService.isGroupEventPendingForUser(recipientId, storedEventId)) {

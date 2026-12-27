@@ -157,8 +157,9 @@ public class TempMessageService {
     }
 
     /**
-     * Removes pending group deliveries for a user who left/was removed from a group,
-     * and cleans up any parent `temp_messages` rows that now have zero remaining recipients.
+     * Removes ALL undelivered pending group deliveries for a user who left/was removed
+     * from a group, and cleans up any parent `temp_messages` rows that now have zero
+     * remaining recipients. Also cleans up direct rows targeting that group if any.
      */
     @Transactional
     public void cleanupRemovedGroupMember(Long groupId, Long userId) {

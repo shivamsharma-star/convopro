@@ -182,15 +182,20 @@ public class GroupService {
         if (inviteLink == null || inviteLink.trim().isEmpty() || userId == null) {
             throw new IllegalArgumentException("inviteLink and userId are required");
         }
-        String normalized = inviteLink.trim();
-        // Support full URL or raw code
-        if (normalized.contains("/g/")) {
-            normalized = normalized.substring(normalized.lastIndexOf("/g/") + 3).trim();
+        String normalized = inviteLink.trim().toUpperCase();
+        // Also gracefully accept legacy URL format without ever exposing server URLs back
+        if (normalized.contains("/G/")) {
+            normalized = normalized.substring(normalized.lastIndexOf("/G/") + 3).trim();
         }
-        String fullLink = "https://convopro.softmax.in/g/" + normalized;
-        ChatGroup group = groupRepo.findByInviteLink(fullLink)
+        final String lookup = normalized;
+        ChatGroup group = groupRepo.findByInviteLink(lookup)
                 .or(() -> groupRepo.findByInviteLink(inviteLink.trim()))
-                .orElseThrow(() -> new IllegalArgumentException("Invalid or expired group invite link"));
+                .orElseThrow(() -> new IllegalArgumentException("Invalid or expired group join code"));
+        // Auto-upgrade any legacy URL-based invite to pure join code
+        if (group.getInviteLink() != null && group.getInviteLink().contains("/")) {
+            group.setInviteLink(generateInviteLink());
+            groupRepo.save(group);
+        }
 
         if (!memberRepo.existsByGroupIdAndUserId(group.getId(), userId)) {
             GroupMember gm = new GroupMember();
@@ -373,15 +378,19 @@ public class GroupService {
     }
 
     private void ensureInviteLink(ChatGroup g) {
-        if (g.getInviteLink() == null || g.getInviteLink().isBlank()) {
+        if (g.getInviteLink() == null
+                || g.getInviteLink().isBlank()
+                || g.getInviteLink().contains("/")
+                || g.getInviteLink().toLowerCase().contains("http")) {
             g.setInviteLink(generateInviteLink());
             groupRepo.save(g);
         }
     }
 
+    /** Generates a clean join code ONLY — never exposes the server URL. */
     private String generateInviteLink() {
-        String code = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-        return "https://convopro.softmax.in/g/" + code;
+        String raw = UUID.randomUUID().toString().replace("-", "").toUpperCase();
+        return "CNV-" + raw.substring(0, 4) + "-" + raw.substring(4, 8);
     }
 
     private List<Long> getEffectiveAdminIds(ChatGroup group) {
