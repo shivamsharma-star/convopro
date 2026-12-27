@@ -156,6 +156,19 @@ public class GroupController {
         }
     }
 
+    @PostMapping("/regenerate-code")
+    public ResponseEntity<?> regenerateCode(@RequestBody Map<String, Object> body) {
+        try {
+            Long groupId = getLong(body, "groupId");
+            Long requesterId = getLong(body, "requesterId");
+            return ResponseEntity.ok(groupService.regenerateJoinCode(groupId, requesterId));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+    }
+
     @PostMapping("/delete")
     public ResponseEntity<?> deleteGroup(@RequestBody Map<String, Object> body) {
         try {

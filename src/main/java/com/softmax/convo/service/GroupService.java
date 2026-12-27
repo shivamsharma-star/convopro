@@ -352,6 +352,16 @@ public class GroupService {
         return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(groupId));
     }
 
+    /** Generates a fresh join code for the group (admin only; old code stops working). */
+    @Transactional
+    public Map<String, Object> regenerateJoinCode(Long groupId, Long requesterId) {
+        ChatGroup group = requireAdmin(groupId, requesterId);
+        group.setInviteLink(generateInviteLink());
+        group.setUpdatedAt(LocalDateTime.now());
+        groupRepo.save(group);
+        return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(groupId));
+    }
+
     @Transactional
     public void deleteGroup(Long groupId, Long requesterId) {
         ChatGroup group = requireAdmin(groupId, requesterId);
