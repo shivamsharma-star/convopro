@@ -10,7 +10,8 @@ import java.time.LocalDateTime;
         name = "chat_groups",
         indexes = {
                 @Index(name = "idx_chat_groups_admin", columnList = "adminId"),
-                @Index(name = "idx_chat_groups_updated", columnList = "updatedAt")
+                @Index(name = "idx_chat_groups_updated", columnList = "updatedAt"),
+                @Index(name = "idx_chat_groups_invite", columnList = "inviteLink", unique = true)
         }
 )
 @Getter
@@ -26,14 +27,27 @@ public class ChatGroup {
     @Column(nullable = false, length = 120)
     private String name;
 
-    @Column(length = 300)
+    @Column(length = 500)
     private String description;
 
     @Column(columnDefinition = "TEXT")
     private String avatarUrl;
 
+    /** JSON array string of up to 5 group profile photo URLs. */
+    @Column(columnDefinition = "TEXT")
+    private String avatarPhotosJson;
+
+    /** Unique shareable group invite link / code. */
+    @Column(unique = true, length = 96)
+    private String inviteLink;
+
+    /** Primary creator/admin ID (kept for backwards compatibility & index). */
     @Column(nullable = false)
     private Long adminId;
+
+    /** JSON array string of all group admin user IDs (e.g. "[1,5,12]"). */
+    @Column(columnDefinition = "TEXT")
+    private String adminIdsJson;
 
     @Column(nullable = false)
     private LocalDateTime createdAt = LocalDateTime.now();

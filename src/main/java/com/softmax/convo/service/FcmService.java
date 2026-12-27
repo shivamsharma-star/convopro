@@ -142,7 +142,7 @@ public class FcmService {
                             senderName + " deleted the chat",
                             true
                     );
-                    case ADVANCE_PRIVACY, BLOCK_USER, UNBLOCK_USER -> sendSyncPush(
+                    case ADVANCE_PRIVACY, DISAPPEARING_TIMER, BLOCK_USER, UNBLOCK_USER -> sendSyncPush(
                             device.getFcmToken(),
                             action.name(),
                             eventId,
@@ -152,6 +152,32 @@ public class FcmService {
                             null,
                             false
                     );
+                    case SCREENSHOT_TAKEN -> sendSyncPush(
+                            device.getFcmToken(),
+                            action.name(),
+                            eventId,
+                            messageId,
+                            senderId,
+                            senderName,
+                            senderName + " took a screenshot",
+                            true
+                    );
+                    case GROUP_SCREENSHOT_TAKEN -> {
+                        String groupName = getString(payload, "groupName");
+                        String title = (groupName != null && !groupName.isBlank())
+                                ? groupName
+                                : "Group";
+                        sendSyncPush(
+                                device.getFcmToken(),
+                                action.name(),
+                                eventId,
+                                messageId,
+                                senderId,
+                                title,
+                                senderName + " took a screenshot",
+                                true
+                        );
+                    }
                     case GROUP_MESSAGE -> {
                         String groupName = getString(payload, "groupName");
                         String title = (groupName != null && !groupName.isBlank())

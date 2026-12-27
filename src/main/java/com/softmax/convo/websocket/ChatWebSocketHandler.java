@@ -428,6 +428,8 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
                 || action == WsActionType.DELETE_MESSAGE
                 || action == WsActionType.DELETE_CHAT
                 || action == WsActionType.ADVANCE_PRIVACY
+                || action == WsActionType.DISAPPEARING_TIMER
+                || action == WsActionType.SCREENSHOT_TAKEN
                 || action == WsActionType.BLOCK_USER
                 || action == WsActionType.UNBLOCK_USER) {
             // Watchdog for half-open/zombie mobile sockets:
@@ -559,7 +561,8 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
                 || action == WsActionType.GROUP_EDIT_MESSAGE
                 || action == WsActionType.GROUP_DELETE_MESSAGE
                 || action == WsActionType.GROUP_REACTION
-                || action == WsActionType.GROUP_EVENT;
+                || action == WsActionType.GROUP_EVENT
+                || action == WsActionType.GROUP_SCREENSHOT_TAKEN;
     }
 
     private boolean isCallAction(WsActionType action) {

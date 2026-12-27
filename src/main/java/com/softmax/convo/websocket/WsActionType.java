@@ -8,6 +8,8 @@ public enum WsActionType {
     DELETE_MESSAGE,   // delete for everyone
     DELETE_CHAT,      // delete chat on both devices
     ADVANCE_PRIVACY,  // toggle advance chat privacy symmetrically on both devices (no server list)
+    DISAPPEARING_TIMER, // toggle disappearing messages timer (off / after_seen / 24h / 7d / 30d)
+    SCREENSHOT_TAKEN, // notify peer when screenshot is taken while advance privacy is OFF
     BLOCK_USER,       // block peer symmetrically via protocol (NO block list on server)
     UNBLOCK_USER,     // unblock peer via protocol (NO block list on server)
     REACTION,         // normal reaction on message
@@ -21,13 +23,14 @@ public enum WsActionType {
     PONG,             // keepalive pong
 
     // ===================== GROUPS =====================
-    GROUP_MESSAGE,        // new group message stored once in temp_messages under groupId
-    GROUP_EDIT_MESSAGE,   // edit group message
-    GROUP_DELETE_MESSAGE, // delete group message for everyone
-    GROUP_REACTION,       // reaction on group message
-    GROUP_EVENT,          // group created / member added / removed / updated / admin changed
-    GROUP_TYPING,         // ephemeral typing indicator in group
-    ACK_GROUP_EVENT,      // member persisted a group envelope (row deleted when ALL members ACK)
+    GROUP_MESSAGE,          // new group message stored once in temp_messages under groupId
+    GROUP_EDIT_MESSAGE,     // edit group message
+    GROUP_DELETE_MESSAGE,   // delete group message for everyone
+    GROUP_REACTION,         // reaction on group message
+    GROUP_EVENT,            // group created / member added / removed / updated / admin changed
+    GROUP_SCREENSHOT_TAKEN, // notify group when a member takes a screenshot
+    GROUP_TYPING,           // ephemeral typing indicator in group
+    ACK_GROUP_EVENT,        // member persisted a group envelope (row deleted when ALL members ACK)
 
     // ===================== PRESENCE =====================
     USER_ONLINE,

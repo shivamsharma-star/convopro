@@ -1,5 +1,7 @@
 package com.softmax.convo.service;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.softmax.convo.model.ChatGroup;
 import com.softmax.convo.model.GroupMember;
 import com.softmax.convo.model.User;
@@ -17,26 +19,37 @@ import java.util.stream.Collectors;
 @Service
 public class GroupService {
 
+    public static final int MAX_GROUP_PHOTOS = 5;
+
     private final ChatGroupRepository groupRepo;
     private final GroupMemberRepository memberRepo;
     private final UserRepository userRepo;
     private final TempMessageService tempService;
+    private final ObjectMapper mapper;
 
     public GroupService(
             ChatGroupRepository groupRepo,
             GroupMemberRepository memberRepo,
             UserRepository userRepo,
-            TempMessageService tempService
+            TempMessageService tempService,
+            ObjectMapper mapper
     ) {
         this.groupRepo = groupRepo;
         this.memberRepo = memberRepo;
         this.userRepo = userRepo;
         this.tempService = tempService;
+        this.mapper = mapper;
     }
 
     public boolean isMember(Long groupId, Long userId) {
         if (groupId == null || userId == null) return false;
         return memberRepo.existsByGroupIdAndUserId(groupId, userId);
+    }
+
+    public boolean isAdmin(ChatGroup group, Long userId) {
+        if (group == null || userId == null) return false;
+        if (userId.equals(group.getAdminId())) return true;
+        return parseAdminIds(group.getAdminIdsJson()).contains(userId);
     }
 
     public List<Long> getMemberUserIds(Long groupId) {
@@ -50,6 +63,7 @@ public class GroupService {
             String name,
             String description,
             String avatarUrl,
+            String avatarPhotosJson,
             Collection<Long> memberIds
     ) {
         if (adminId == null) throw new IllegalArgumentException("adminId is required");
@@ -57,12 +71,18 @@ public class GroupService {
             throw new IllegalArgumentException("Group name is required");
         }
 
+        List<String> photos = normalizePhotos(avatarPhotosJson, avatarUrl);
+        String inviteCode = generateInviteLink();
+
         LocalDateTime now = LocalDateTime.now();
         ChatGroup group = new ChatGroup();
         group.setName(name.trim());
         group.setDescription(description == null ? "" : description.trim());
-        group.setAvatarUrl(avatarUrl);
+        group.setAvatarUrl(photos.isEmpty() ? avatarUrl : photos.get(0));
+        group.setAvatarPhotosJson(toJson(photos));
+        group.setInviteLink(inviteCode);
         group.setAdminId(adminId);
+        group.setAdminIdsJson(toJson(List.of(adminId)));
         group.setCreatedAt(now);
         group.setUpdatedAt(now);
         ChatGroup saved = groupRepo.save(group);
@@ -108,6 +128,7 @@ public class GroupService {
 
         List<Map<String, Object>> result = new ArrayList<>(groups.size());
         for (ChatGroup g : groups) {
+            ensureInviteLink(g);
             List<GroupMember> gmList = byGroup.getOrDefault(g.getId(), List.of());
             result.add(buildGroupDto(g, gmList, userMap));
         }
@@ -120,6 +141,7 @@ public class GroupService {
         if (requesterId != null && !memberRepo.existsByGroupIdAndUserId(groupId, requesterId)) {
             throw new SecurityException("Not a member of this group");
         }
+        ensureInviteLink(group);
         List<GroupMember> members = memberRepo.findByGroupIdOrderByJoinedAtAsc(groupId);
         return buildGroupDto(group, members);
     }
@@ -156,6 +178,34 @@ public class GroupService {
     }
 
     @Transactional
+    public Map<String, Object> joinByInviteLink(String inviteLink, Long userId) {
+        if (inviteLink == null || inviteLink.trim().isEmpty() || userId == null) {
+            throw new IllegalArgumentException("inviteLink and userId are required");
+        }
+        String normalized = inviteLink.trim();
+        // Support full URL or raw code
+        if (normalized.contains("/g/")) {
+            normalized = normalized.substring(normalized.lastIndexOf("/g/") + 3).trim();
+        }
+        String fullLink = "https://convopro.softmax.in/g/" + normalized;
+        ChatGroup group = groupRepo.findByInviteLink(fullLink)
+                .or(() -> groupRepo.findByInviteLink(inviteLink.trim()))
+                .orElseThrow(() -> new IllegalArgumentException("Invalid or expired group invite link"));
+
+        if (!memberRepo.existsByGroupIdAndUserId(group.getId(), userId)) {
+            GroupMember gm = new GroupMember();
+            gm.setGroupId(group.getId());
+            gm.setUserId(userId);
+            gm.setRole(GroupMember.ROLE_MEMBER);
+            gm.setJoinedAt(LocalDateTime.now());
+            memberRepo.save(gm);
+            group.setUpdatedAt(LocalDateTime.now());
+            groupRepo.save(group);
+        }
+        return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(group.getId()));
+    }
+
+    @Transactional
     public Map<String, Object> removeMember(
             Long groupId,
             Long requesterId,
@@ -164,13 +214,16 @@ public class GroupService {
         ChatGroup group = groupRepo.findById(groupId)
                 .orElseThrow(() -> new IllegalArgumentException("Group not found"));
         boolean isSelf = requesterId != null && requesterId.equals(targetUserId);
-        boolean isAdmin = requesterId != null && requesterId.equals(group.getAdminId());
-        if (!isSelf && !isAdmin) {
+        boolean requesterAdmin = isAdmin(group, requesterId);
+        if (!isSelf && !requesterAdmin) {
             throw new SecurityException("Only group admin can remove members");
         }
 
         memberRepo.deleteByGroupIdAndUserId(groupId, targetUserId);
         tempService.cleanupRemovedGroupMember(groupId, targetUserId);
+
+        Set<Long> admins = new LinkedHashSet<>(getEffectiveAdminIds(group));
+        admins.remove(targetUserId);
 
         List<GroupMember> remaining = memberRepo.findByGroupIdOrderByJoinedAtAsc(groupId);
         if (remaining.isEmpty()) {
@@ -179,13 +232,16 @@ public class GroupService {
             return Map.of("groupId", groupId, "deleted", true, "members", List.of());
         }
 
-        // If admin left, auto-promote the earliest joined remaining member.
-        if (group.getAdminId().equals(targetUserId)) {
+        // If no admins remain, auto-promote the earliest joined member.
+        if (admins.isEmpty()) {
             GroupMember nextAdmin = remaining.get(0);
             nextAdmin.setRole(GroupMember.ROLE_ADMIN);
             memberRepo.save(nextAdmin);
-            group.setAdminId(nextAdmin.getUserId());
+            admins.add(nextAdmin.getUserId());
         }
+        Long primaryAdmin = admins.iterator().next();
+        group.setAdminId(primaryAdmin);
+        group.setAdminIdsJson(toJson(new ArrayList<>(admins)));
         group.setUpdatedAt(LocalDateTime.now());
         groupRepo.save(group);
 
@@ -198,7 +254,8 @@ public class GroupService {
             Long requesterId,
             String name,
             String description,
-            String avatarUrl
+            String avatarUrl,
+            String avatarPhotosJson
     ) {
         ChatGroup group = requireAdmin(groupId, requesterId);
         if (name != null && !name.trim().isEmpty()) {
@@ -207,9 +264,62 @@ public class GroupService {
         if (description != null) {
             group.setDescription(description.trim());
         }
-        if (avatarUrl != null) {
-            group.setAvatarUrl(avatarUrl);
+        if (avatarPhotosJson != null || avatarUrl != null) {
+            List<String> photos = normalizePhotos(
+                    avatarPhotosJson != null ? avatarPhotosJson : group.getAvatarPhotosJson(),
+                    avatarUrl
+            );
+            group.setAvatarPhotosJson(toJson(photos));
+            group.setAvatarUrl(photos.isEmpty() ? "" : photos.get(0));
         }
+        group.setUpdatedAt(LocalDateTime.now());
+        groupRepo.save(group);
+        return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(groupId));
+    }
+
+    /** Adds a member to `chat_groups.adminIdsJson` and sets their role to ADMIN. */
+    @Transactional
+    public Map<String, Object> promoteAdmin(
+            Long groupId,
+            Long requesterId,
+            Long targetUserId
+    ) {
+        ChatGroup group = requireAdmin(groupId, requesterId);
+        GroupMember member = memberRepo.findByGroupIdAndUserId(groupId, targetUserId)
+                .orElseThrow(() -> new IllegalArgumentException("User is not a member of this group"));
+
+        Set<Long> admins = new LinkedHashSet<>(getEffectiveAdminIds(group));
+        admins.add(targetUserId);
+        member.setRole(GroupMember.ROLE_ADMIN);
+        memberRepo.save(member);
+
+        group.setAdminIdsJson(toJson(new ArrayList<>(admins)));
+        group.setUpdatedAt(LocalDateTime.now());
+        groupRepo.save(group);
+        return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(groupId));
+    }
+
+    /** Removes a member from `chat_groups.adminIdsJson` (keeps at least 1 admin). */
+    @Transactional
+    public Map<String, Object> demoteAdmin(
+            Long groupId,
+            Long requesterId,
+            Long targetUserId
+    ) {
+        ChatGroup group = requireAdmin(groupId, requesterId);
+        Set<Long> admins = new LinkedHashSet<>(getEffectiveAdminIds(group));
+        if (admins.size() <= 1 && admins.contains(targetUserId)) {
+            throw new IllegalArgumentException("Group must have at least one admin");
+        }
+        admins.remove(targetUserId);
+        memberRepo.findByGroupIdAndUserId(groupId, targetUserId).ifPresent(m -> {
+            m.setRole(GroupMember.ROLE_MEMBER);
+            memberRepo.save(m);
+        });
+        if (!admins.contains(group.getAdminId())) {
+            group.setAdminId(admins.iterator().next());
+        }
+        group.setAdminIdsJson(toJson(new ArrayList<>(admins)));
         group.setUpdatedAt(LocalDateTime.now());
         groupRepo.save(group);
         return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(groupId));
@@ -225,14 +335,13 @@ public class GroupService {
         GroupMember newAdmin = memberRepo.findByGroupIdAndUserId(groupId, newAdminId)
                 .orElseThrow(() -> new IllegalArgumentException("User is not a member of this group"));
 
-        memberRepo.findByGroupIdAndUserId(groupId, requesterId).ifPresent(old -> {
-            old.setRole(GroupMember.ROLE_MEMBER);
-            memberRepo.save(old);
-        });
         newAdmin.setRole(GroupMember.ROLE_ADMIN);
         memberRepo.save(newAdmin);
 
+        Set<Long> admins = new LinkedHashSet<>(getEffectiveAdminIds(group));
+        admins.add(newAdminId);
         group.setAdminId(newAdminId);
+        group.setAdminIdsJson(toJson(new ArrayList<>(admins)));
         group.setUpdatedAt(LocalDateTime.now());
         groupRepo.save(group);
         return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(groupId));
@@ -257,10 +366,68 @@ public class GroupService {
     private ChatGroup requireAdmin(Long groupId, Long requesterId) {
         ChatGroup group = groupRepo.findById(groupId)
                 .orElseThrow(() -> new IllegalArgumentException("Group not found"));
-        if (requesterId == null || !requesterId.equals(group.getAdminId())) {
+        if (!isAdmin(group, requesterId)) {
             throw new SecurityException("Only group admin can perform this action");
         }
         return group;
+    }
+
+    private void ensureInviteLink(ChatGroup g) {
+        if (g.getInviteLink() == null || g.getInviteLink().isBlank()) {
+            g.setInviteLink(generateInviteLink());
+            groupRepo.save(g);
+        }
+    }
+
+    private String generateInviteLink() {
+        String code = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        return "https://convopro.softmax.in/g/" + code;
+    }
+
+    private List<Long> getEffectiveAdminIds(ChatGroup group) {
+        Set<Long> ids = new LinkedHashSet<>(parseAdminIds(group.getAdminIdsJson()));
+        if (group.getAdminId() != null) ids.add(group.getAdminId());
+        return new ArrayList<>(ids);
+    }
+
+    private List<Long> parseAdminIds(String json) {
+        if (json == null || json.isBlank()) return List.of();
+        try {
+            List<Long> parsed = mapper.readValue(json, new TypeReference<List<Long>>() {});
+            return parsed == null ? List.of() : parsed.stream().filter(Objects::nonNull).toList();
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private List<String> normalizePhotos(String json, String primaryUrl) {
+        List<String> list = new ArrayList<>();
+        if (json != null && !json.isBlank()) {
+            try {
+                List<String> parsed = mapper.readValue(json, new TypeReference<List<String>>() {});
+                if (parsed != null) {
+                    for (String s : parsed) {
+                        if (s != null && !s.isBlank() && !list.contains(s.trim())) {
+                            list.add(s.trim());
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        if (primaryUrl != null && !primaryUrl.isBlank()) {
+            String p = primaryUrl.trim();
+            list.remove(p);
+            list.add(0, p);
+        }
+        return list.size() > MAX_GROUP_PHOTOS ? list.subList(0, MAX_GROUP_PHOTOS) : list;
+    }
+
+    private String toJson(Object value) {
+        try {
+            return mapper.writeValueAsString(value);
+        } catch (Exception e) {
+            return "[]";
+        }
     }
 
     private Map<String, Object> buildGroupDto(ChatGroup group, List<GroupMember> members) {
@@ -275,12 +442,16 @@ public class GroupService {
             List<GroupMember> members,
             Map<Long, User> userMap
     ) {
+        List<Long> adminIds = getEffectiveAdminIds(group);
+        Set<Long> adminSet = new HashSet<>(adminIds);
+        List<String> photos = normalizePhotos(group.getAvatarPhotosJson(), group.getAvatarUrl());
+
         List<Map<String, Object>> memberDtos = new ArrayList<>(members.size());
         for (GroupMember m : members) {
             User u = userMap.get(m.getUserId());
             Map<String, Object> dto = new LinkedHashMap<>();
             dto.put("userId", m.getUserId());
-            dto.put("role", m.getRole());
+            dto.put("role", adminSet.contains(m.getUserId()) ? GroupMember.ROLE_ADMIN : m.getRole());
             dto.put("joinedAt", m.getJoinedAt().toString());
             if (u != null) {
                 dto.put("username", u.getUsername());
@@ -298,8 +469,11 @@ public class GroupService {
         out.put("id", group.getId());
         out.put("name", group.getName());
         out.put("description", group.getDescription() == null ? "" : group.getDescription());
-        out.put("avatarUrl", group.getAvatarUrl());
+        out.put("avatarUrl", photos.isEmpty() ? group.getAvatarUrl() : photos.get(0));
+        out.put("avatarPhotosJson", toJson(photos));
+        out.put("inviteLink", group.getInviteLink());
         out.put("adminId", group.getAdminId());
+        out.put("adminIds", adminIds);
         out.put("createdAt", group.getCreatedAt().toString());
         out.put("updatedAt", group.getUpdatedAt().toString());
         out.put("memberCount", members.size());

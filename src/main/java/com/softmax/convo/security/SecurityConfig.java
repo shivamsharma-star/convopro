@@ -67,7 +67,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/users/check-username", "/users/check-email", "/users/search").permitAll()
 
                         // Group management endpoints
-                        .requestMatchers(HttpMethod.POST, "/groups", "/groups/add-members", "/groups/remove-member", "/groups/update", "/groups/transfer-admin", "/groups/delete").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/groups", "/groups/add-members", "/groups/remove-member", "/groups/update", "/groups/transfer-admin", "/groups/promote-admin", "/groups/demote-admin", "/groups/join", "/groups/delete").permitAll()
                         .requestMatchers(HttpMethod.GET, "/groups/user", "/groups/detail").permitAll()
 
                         // Health check only (all other actuator endpoints denied)

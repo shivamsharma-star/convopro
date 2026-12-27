@@ -24,9 +24,11 @@ public class GroupController {
             String name = getString(body, "name");
             String description = getString(body, "description");
             String avatarUrl = getString(body, "avatarUrl");
+            String avatarPhotosJson = getString(body, "avatarPhotosJson");
             List<Long> memberIds = getLongList(body, "memberIds");
-            Map<String, Object> created =
-                    groupService.createGroup(adminId, name, description, avatarUrl, memberIds);
+            Map<String, Object> created = groupService.createGroup(
+                    adminId, name, description, avatarUrl, avatarPhotosJson, memberIds
+            );
             return ResponseEntity.status(HttpStatus.CREATED).body(created);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
@@ -88,11 +90,53 @@ public class GroupController {
             String name = getString(body, "name");
             String description = getString(body, "description");
             String avatarUrl = getString(body, "avatarUrl");
+            String avatarPhotosJson = getString(body, "avatarPhotosJson");
             return ResponseEntity.ok(
-                    groupService.updateGroup(groupId, requesterId, name, description, avatarUrl)
+                    groupService.updateGroup(
+                            groupId, requesterId, name, description, avatarUrl, avatarPhotosJson
+                    )
             );
         } catch (SecurityException e) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    @PostMapping("/promote-admin")
+    public ResponseEntity<?> promoteAdmin(@RequestBody Map<String, Object> body) {
+        try {
+            Long groupId = getLong(body, "groupId");
+            Long requesterId = getLong(body, "requesterId");
+            Long targetUserId = getLong(body, "targetUserId");
+            return ResponseEntity.ok(groupService.promoteAdmin(groupId, requesterId, targetUserId));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    @PostMapping("/demote-admin")
+    public ResponseEntity<?> demoteAdmin(@RequestBody Map<String, Object> body) {
+        try {
+            Long groupId = getLong(body, "groupId");
+            Long requesterId = getLong(body, "requesterId");
+            Long targetUserId = getLong(body, "targetUserId");
+            return ResponseEntity.ok(groupService.demoteAdmin(groupId, requesterId, targetUserId));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    @PostMapping("/join")
+    public ResponseEntity<?> joinByLink(@RequestBody Map<String, Object> body) {
+        try {
+            String inviteLink = getString(body, "inviteLink");
+            Long userId = getLong(body, "userId");
+            return ResponseEntity.ok(groupService.joinByInviteLink(inviteLink, userId));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }
