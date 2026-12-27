@@ -8,6 +8,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.LocalDateTime;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -16,13 +17,23 @@ public interface TempMessageRepository
 
     List<TempMessageEntity> findByReceiverIdOrderByCreatedAtAscIdAsc(Long receiverId);
 
+    List<TempMessageEntity> findByEventIdInOrderByCreatedAtAscIdAsc(Collection<String> eventIds);
+
     Optional<TempMessageEntity> findFirstByReceiverIdAndActionAndMessageId(
             Long receiverId,
             String action,
             String messageId
     );
 
+    Optional<TempMessageEntity> findFirstByGroupIdAndActionAndMessageId(
+            Long groupId,
+            String action,
+            String messageId
+    );
+
     boolean existsByReceiverIdAndEventId(Long receiverId, String eventId);
+
+    boolean existsByEventId(String eventId);
 
     @Modifying
     @Transactional
@@ -31,6 +42,16 @@ public interface TempMessageRepository
             @Param("rid") Long receiverId,
             @Param("eid") String eventId
     );
+
+    @Modifying
+    @Transactional
+    @Query("delete from TempMessageEntity t where t.eventId = :eid")
+    int deleteByEventId(@Param("eid") String eventId);
+
+    @Modifying
+    @Transactional
+    @Query("delete from TempMessageEntity t where t.groupId = :gid")
+    int deleteByGroupId(@Param("gid") Long groupId);
 
     @Modifying
     @Transactional

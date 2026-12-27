@@ -3,6 +3,7 @@ package com.softmax.convo.websocket;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.softmax.convo.model.TempMessageEntity;
 import com.softmax.convo.service.FcmService;
+import com.softmax.convo.service.GroupService;
 import com.softmax.convo.service.LastSeenService;
 import com.softmax.convo.service.TempMessageService;
 import jakarta.annotation.PreDestroy;
@@ -41,17 +42,20 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     private final TempMessageService tempService;
     private final LastSeenService lastSeenService;
     private final FcmService fcmService;
+    private final GroupService groupService;
 
     public ChatWebSocketHandler(
             ObjectMapper mapper,
             TempMessageService tempService,
             LastSeenService lastSeenService,
-            FcmService fcmService
+            FcmService fcmService,
+            GroupService groupService
     ) {
         this.mapper = mapper;
         this.tempService = tempService;
         this.lastSeenService = lastSeenService;
         this.fcmService = fcmService;
+        this.groupService = groupService;
     }
 
     @PreDestroy
@@ -81,9 +85,9 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             }
         }
 
-        // CRITICAL: Replay guaranteed pending events WITHOUT deleting them!
-        // Each event stays in temp_messages until the client explicitly sends
-        // ACK_EVENT (with eventId) or ACK_DELIVERED (with messageId).
+        // CRITICAL: Replay guaranteed pending direct AND group events WITHOUT deleting them!
+        // Direct events stay in temp_messages until ACK_EVENT / ACK_DELIVERED.
+        // Group events stay in temp_messages until EVERY group member sends ACK_GROUP_EVENT / ACK_EVENT.
         replayPending(userId, session);
     }
 
@@ -140,15 +144,99 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         Map<String, Object> rawPayload = (Map<String, Object>) ws.getPayload();
         Map<String, Object> payload = new HashMap<>(rawPayload);
 
+        // -------- Presence Snapshot Query --------
+        if (action == WsActionType.PRESENCE_QUERY) {
+            List<Long> requested = getLongList(payload, "userIds");
+            List<Long> online = new ArrayList<>();
+            for (Long uid : requested) {
+                WebSocketSession s = ONLINE_USERS.get(uid);
+                if (s != null && s.isOpen()) {
+                    online.add(uid);
+                }
+            }
+            WsPayload snapshot = new WsPayload(
+                    WsActionType.PRESENCE_SNAPSHOT.name(),
+                    Map.of("onlineUserIds", online)
+            );
+            sendSafe(session, toJson(snapshot));
+            return;
+        }
+
+        // -------- Explicit Group-Event ACK (deletes parent temp_messages row only when ALL members ACK) --------
+        if (action == WsActionType.ACK_GROUP_EVENT) {
+            String eventId = getString(payload, "eventId");
+            Long groupId = getLong(payload, "groupId");
+            String messageId = getString(payload, "messageId");
+            if (eventId != null && !eventId.isBlank()) {
+                tempService.acknowledgeGroupEvent(sessionUserId, eventId);
+            } else if (groupId != null && messageId != null && !messageId.isBlank()) {
+                tempService.acknowledgeGroupMessageDelivered(sessionUserId, groupId, messageId);
+            }
+            return;
+        }
+
         // -------- Explicit Guaranteed-Event ACK (deletes from temp_messages) --------
         if (action == WsActionType.ACK_EVENT) {
             String eventId = getString(payload, "eventId");
             String messageId = getString(payload, "messageId");
-            if (eventId != null && !eventId.isBlank()) {
+            Long groupId = getLong(payload, "groupId");
+            if (groupId != null) {
+                if (eventId != null && !eventId.isBlank()) {
+                    tempService.acknowledgeGroupEvent(sessionUserId, eventId);
+                } else if (messageId != null && !messageId.isBlank()) {
+                    tempService.acknowledgeGroupMessageDelivered(sessionUserId, groupId, messageId);
+                }
+            } else if (eventId != null && !eventId.isBlank()) {
                 tempService.acknowledgeEvent(sessionUserId, eventId);
             } else if (messageId != null && !messageId.isBlank()) {
                 tempService.acknowledgeNewMessageDelivered(sessionUserId, messageId);
             }
+            return;
+        }
+
+        // ================= GROUP EPHEMERAL TYPING =================
+        if (action == WsActionType.GROUP_TYPING) {
+            Long groupId = getLong(payload, "groupId");
+            if (groupId == null || !groupService.isMember(groupId, sessionUserId)) return;
+            payload.put("senderId", sessionUserId);
+            ws.setPayload(payload);
+            String json = toJson(ws);
+            for (Long memberId : groupService.getMemberUserIds(groupId)) {
+                if (memberId.equals(sessionUserId)) continue;
+                WebSocketSession target = ONLINE_USERS.get(memberId);
+                if (target != null && target.isOpen()) {
+                    if (!sendSafe(target, json)) {
+                        evictBrokenSession(memberId, target);
+                    }
+                }
+            }
+            return;
+        }
+
+        // ================= GROUP GUARANTEED EVENTS =================
+        // Stored ONCE in temp_messages under groupId; deleted ONLY when ALL group members ACK!
+        if (isGroupGuaranteedAction(action)) {
+            Long groupId = getLong(payload, "groupId");
+            if (groupId == null || !groupService.isMember(groupId, sessionUserId)) return;
+            payload.put("senderId", sessionUserId);
+            List<Long> recipients = new ArrayList<>();
+            for (Long memberId : groupService.getMemberUserIds(groupId)) {
+                if (!memberId.equals(sessionUserId)) {
+                    recipients.add(memberId);
+                }
+            }
+            if (action == WsActionType.GROUP_EVENT) {
+                // Also include any explicit extra recipients (e.g. a just-removed member to notify them).
+                for (Long extraId : getLongList(payload, "extraRecipientIds")) {
+                    if (extraId != null && !extraId.equals(sessionUserId) && !recipients.contains(extraId)) {
+                        recipients.add(extraId);
+                    }
+                }
+            }
+            if (action == WsActionType.GROUP_MESSAGE) {
+                groupService.touchUpdatedAt(groupId);
+            }
+            persistAndDeliverGroup(ws, payload, groupId, sessionUserId, recipients);
             return;
         }
 
@@ -158,8 +246,19 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
 
         // ================= PRESENCE EVENTS =================
         if (action == WsActionType.USER_ONLINE || action == WsActionType.USER_OFFLINE) {
-            if (receiverOnline) {
-                sendSafe(receiver, toJson(ws));
+            payload.put("senderId", sessionUserId);
+            ws.setPayload(payload);
+            String json = toJson(ws);
+            List<Long> targets = getLongList(payload, "receiverIds");
+            if (!targets.isEmpty()) {
+                for (Long tid : targets) {
+                    WebSocketSession s = ONLINE_USERS.get(tid);
+                    if (s != null && s.isOpen()) {
+                        sendSafe(s, json);
+                    }
+                }
+            } else if (receiverOnline) {
+                sendSafe(receiver, json);
             }
             return;
         }
@@ -199,14 +298,23 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         if (action == WsActionType.ACK_DELIVERED || action == WsActionType.ACK_SEEN) {
             String messageId = getString(payload, "messageId");
             String ackedEventId = getString(payload, "eventId");
+            Long groupId = getLong(payload, "groupId");
 
             // Confirm receipt for the acknowledging user FIRST so their pending row is cleared.
             if (action == WsActionType.ACK_DELIVERED) {
-                if (ackedEventId != null && !ackedEventId.isBlank()) {
-                    tempService.acknowledgeEvent(sessionUserId, ackedEventId);
-                }
-                if (messageId != null && !messageId.isBlank()) {
-                    tempService.acknowledgeNewMessageDelivered(sessionUserId, messageId);
+                if (groupId != null) {
+                    if (ackedEventId != null && !ackedEventId.isBlank()) {
+                        tempService.acknowledgeGroupEvent(sessionUserId, ackedEventId);
+                    } else if (messageId != null && !messageId.isBlank()) {
+                        tempService.acknowledgeGroupMessageDelivered(sessionUserId, groupId, messageId);
+                    }
+                } else {
+                    if (ackedEventId != null && !ackedEventId.isBlank()) {
+                        tempService.acknowledgeEvent(sessionUserId, ackedEventId);
+                    }
+                    if (messageId != null && !messageId.isBlank()) {
+                        tempService.acknowledgeNewMessageDelivered(sessionUserId, messageId);
+                    }
                 }
             }
 
@@ -217,8 +325,10 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             return;
         }
 
-        // ================= GUARANTEED CHAT EVENTS =================
-        // NEW_MESSAGE, EDIT_MESSAGE, DELETE_MESSAGE, DELETE_CHAT, REACTION
+        // ================= GUARANTEED 1-TO-1 CHAT & PROTOCOL EVENTS =================
+        // NEW_MESSAGE, EDIT_MESSAGE, DELETE_MESSAGE, DELETE_CHAT,
+        // ADVANCE_PRIVACY, BLOCK_USER, UNBLOCK_USER, REACTION
+        // (Zero server-side block list or privacy state — pure store-and-forward protocol!)
         persistAndDeliver(ws, payload, receiverId, receiver, receiverOnline, true);
     }
 
@@ -256,7 +366,7 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         closeQuietly(session, CloseStatus.SERVER_ERROR);
     }
 
-    // ================= GUARANTEED STORE-AND-FORWARD =================
+    // ================= GUARANTEED STORE-AND-FORWARD (1-to-1) =================
 
     private void persistAndDeliver(
             WsPayload ws,
@@ -314,14 +424,20 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             // Receiver WS is not connected — send FCM to wake background sync / notify.
             // DB record stays intact until mobile connects WS and sends ACK_EVENT!
             fcmService.sendIfRequired(action, fcmPayload, false);
-        } else if (action == WsActionType.NEW_MESSAGE) {
+        } else if (action == WsActionType.NEW_MESSAGE
+                || action == WsActionType.DELETE_MESSAGE
+                || action == WsActionType.DELETE_CHAT
+                || action == WsActionType.ADVANCE_PRIVACY
+                || action == WsActionType.BLOCK_USER
+                || action == WsActionType.UNBLOCK_USER) {
             // Watchdog for half-open/zombie mobile sockets:
             // If the client hasn't ACKed within 3s, fire FCM wake-up automatically!
             fcmFallbackScheduler.schedule(() -> {
                 try {
                     if (tempService.isEventPending(receiverId, storedEventId)) {
                         log.debug(
-                                "Unacked NEW_MESSAGE {} for user {} after 3s — sending FCM wake-up",
+                                "Unacked {} {} for user {} after 3s — sending FCM wake-up",
+                                action,
                                 storedEventId,
                                 receiverId
                         );
@@ -334,16 +450,97 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         }
     }
 
-    private void replayPending(Long userId, WebSocketSession session) {
-        List<TempMessageEntity> pending = tempService.getPendingForUser(userId);
-        if (pending.isEmpty()) return;
+    // ================= GUARANTEED STORE-ONCE-DELIVER-ALL (GROUPS) =================
 
-        for (TempMessageEntity m : pending) {
-            if (!session.isOpen()) break;
+    private void persistAndDeliverGroup(
+            WsPayload ws,
+            Map<String, Object> payload,
+            Long groupId,
+            Long senderId,
+            List<Long> recipients
+    ) {
+        if (recipients.isEmpty()) return;
+
+        String existingEventId = getString(payload, "eventId");
+        String eventId = (existingEventId != null && !existingEventId.isBlank())
+                ? existingEventId
+                : UUID.randomUUID().toString();
+        payload.put("eventId", eventId);
+        payload.put("groupId", groupId);
+        ws.setPayload(payload);
+
+        String messageId = getString(payload, "messageId");
+        String json = toJson(ws);
+
+        TempMessageEntity entity = new TempMessageEntity();
+        entity.setEventId(eventId);
+        entity.setAction(ws.getAction());
+        entity.setMessageId(messageId);
+        entity.setSenderId(senderId);
+        entity.setReceiverId(null); // group message stored ONCE under groupId
+        entity.setGroupId(groupId);
+        entity.setPayloadJson(json);
+        entity.setCreatedAt(LocalDateTime.now());
+
+        // 1. PERSIST ONE row in temp_messages + delivery rows per member
+        TempMessageEntity stored = tempService.saveGroupEvent(entity, recipients);
+        String storedEventId = stored.getEventId();
+        String storedJson = stored.getPayloadJson();
+
+        WsActionType action = WsActionType.valueOf(ws.getAction());
+
+        // 2. Deliver to every member (live WS if online, else FCM wake-up).
+        // Parent row stays in temp_messages until EVERY member sends ACK_GROUP_EVENT!
+        for (Long recipientId : recipients) {
+            WebSocketSession target = ONLINE_USERS.get(recipientId);
+            boolean online = target != null && target.isOpen();
+            boolean deliveredToSocket = false;
+            if (online) {
+                deliveredToSocket = sendSafe(target, storedJson);
+                if (!deliveredToSocket) {
+                    evictBrokenSession(recipientId, target);
+                }
+            }
+
+            Map<String, Object> fcmPayload = new HashMap<>(payload);
+            fcmPayload.put("receiverId", recipientId);
+            fcmPayload.put("eventId", storedEventId);
+
+            if (!deliveredToSocket) {
+                fcmService.sendIfRequired(action, fcmPayload, false);
+            } else if (action == WsActionType.GROUP_MESSAGE) {
+                fcmFallbackScheduler.schedule(() -> {
+                    try {
+                        if (tempService.isGroupEventPendingForUser(recipientId, storedEventId)) {
+                            fcmService.sendIfRequired(action, fcmPayload, false);
+                        }
+                    } catch (Exception e) {
+                        log.debug("Group FCM fallback error: {}", e.getMessage());
+                    }
+                }, 3, TimeUnit.SECONDS);
+            }
+        }
+        tempService.markAttempted(stored.getId());
+    }
+
+    private void replayPending(Long userId, WebSocketSession session) {
+        List<TempMessageEntity> directPending = tempService.getPendingForUser(userId);
+        for (TempMessageEntity m : directPending) {
+            if (!session.isOpen()) return;
             if (sendSafe(session, m.getPayloadJson())) {
                 tempService.markAttempted(m.getId());
             } else {
-                break;
+                return;
+            }
+        }
+
+        List<TempMessageEntity> groupPending = tempService.getPendingGroupEventsForUser(userId);
+        for (TempMessageEntity m : groupPending) {
+            if (!session.isOpen()) return;
+            if (sendSafe(session, m.getPayloadJson())) {
+                tempService.markAttempted(m.getId());
+            } else {
+                return;
             }
         }
     }
@@ -355,7 +552,15 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         closeQuietly(session, CloseStatus.GOING_AWAY);
     }
 
-    // ================= CALL HELPERS =================
+    // ================= ACTION CLASSIFICATION HELPERS =================
+
+    private boolean isGroupGuaranteedAction(WsActionType action) {
+        return action == WsActionType.GROUP_MESSAGE
+                || action == WsActionType.GROUP_EDIT_MESSAGE
+                || action == WsActionType.GROUP_DELETE_MESSAGE
+                || action == WsActionType.GROUP_REACTION
+                || action == WsActionType.GROUP_EVENT;
+    }
 
     private boolean isCallAction(WsActionType action) {
         return action == WsActionType.CALL_OFFER
@@ -448,5 +653,18 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     private String getString(Map<String, Object> map, String key) {
         Object v = map.get(key);
         return v == null ? null : v.toString();
+    }
+
+    private List<Long> getLongList(Map<String, Object> map, String key) {
+        Object v = map.get(key);
+        if (!(v instanceof List<?> list)) return List.of();
+        List<Long> out = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (item == null) continue;
+            try {
+                out.add(Long.valueOf(item.toString()));
+            } catch (NumberFormatException ignored) {}
+        }
+        return out;
     }
 }

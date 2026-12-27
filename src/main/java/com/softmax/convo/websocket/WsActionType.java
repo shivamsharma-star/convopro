@@ -7,19 +7,33 @@ public enum WsActionType {
     EDIT_MESSAGE,     // user edits a message
     DELETE_MESSAGE,   // delete for everyone
     DELETE_CHAT,      // delete chat on both devices
+    ADVANCE_PRIVACY,  // toggle advance chat privacy symmetrically on both devices (no server list)
+    BLOCK_USER,       // block peer symmetrically via protocol (NO block list on server)
+    UNBLOCK_USER,     // unblock peer via protocol (NO block list on server)
     REACTION,         // normal reaction on message
     LIVE_REACTION,    // live AI/manual floating reaction
     TYPING,           // typing indicator
-    ACK_DELIVERED,    // receiver persisted message (1 tick in new UI)
-    ACK_SEEN,         // receiver read message (2 ticks in new UI)
+    ACK_DELIVERED,    // receiver persisted message (1 tick)
+    ACK_SEEN,         // receiver read message (2 ticks)
     ACK_EVENT,        // receiver explicitly persisted a guaranteed WS envelope (deletes from temp_messages)
     SYNC_PENDING,     // client requests replay of unacked temp_messages
     PING,             // keepalive ping
     PONG,             // keepalive pong
 
+    // ===================== GROUPS =====================
+    GROUP_MESSAGE,        // new group message stored once in temp_messages under groupId
+    GROUP_EDIT_MESSAGE,   // edit group message
+    GROUP_DELETE_MESSAGE, // delete group message for everyone
+    GROUP_REACTION,       // reaction on group message
+    GROUP_EVENT,          // group created / member added / removed / updated / admin changed
+    GROUP_TYPING,         // ephemeral typing indicator in group
+    ACK_GROUP_EVENT,      // member persisted a group envelope (row deleted when ALL members ACK)
+
     // ===================== PRESENCE =====================
     USER_ONLINE,
     USER_OFFLINE,
+    PRESENCE_QUERY,
+    PRESENCE_SNAPSHOT,
 
     // ===================== CALLING / WEBRTC SIGNALING =====================
     CALL_OFFER,       // A -> B : offer SDP

@@ -54,7 +54,11 @@ public class FcmService {
         // ================= PRESENCE & LIVE EVENTS =================
         if (action == WsActionType.USER_ONLINE
                 || action == WsActionType.USER_OFFLINE
+                || action == WsActionType.PRESENCE_QUERY
+                || action == WsActionType.PRESENCE_SNAPSHOT
                 || action == WsActionType.TYPING
+                || action == WsActionType.GROUP_TYPING
+                || action == WsActionType.ACK_GROUP_EVENT
                 || action == WsActionType.LIVE_REACTION) {
             return;
         }
@@ -137,6 +141,43 @@ public class FcmService {
                             senderName,
                             senderName + " deleted the chat",
                             true
+                    );
+                    case ADVANCE_PRIVACY, BLOCK_USER, UNBLOCK_USER -> sendSyncPush(
+                            device.getFcmToken(),
+                            action.name(),
+                            eventId,
+                            messageId,
+                            senderId,
+                            senderName,
+                            null,
+                            false
+                    );
+                    case GROUP_MESSAGE -> {
+                        String groupName = getString(payload, "groupName");
+                        String title = (groupName != null && !groupName.isBlank())
+                                ? groupName
+                                : "Group";
+                        String body = senderName + ": " + (preview != null && !preview.isBlank() ? preview : "New message");
+                        sendSyncPush(
+                                device.getFcmToken(),
+                                action.name(),
+                                eventId,
+                                messageId,
+                                senderId,
+                                title,
+                                body,
+                                true
+                        );
+                    }
+                    case GROUP_EDIT_MESSAGE, GROUP_DELETE_MESSAGE, GROUP_REACTION, GROUP_EVENT -> sendSyncPush(
+                            device.getFcmToken(),
+                            action.name(),
+                            eventId,
+                            messageId,
+                            senderId,
+                            senderName,
+                            null,
+                            false
                     );
                     case REACTION -> sendSyncPush(
                             device.getFcmToken(),
