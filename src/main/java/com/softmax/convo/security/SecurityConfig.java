@@ -64,11 +64,15 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/auth/firebase-login", "/auth/logout").permitAll()
                         .requestMatchers(HttpMethod.POST, "/devices/register", "/devices/deactivate").permitAll()
                         .requestMatchers(HttpMethod.POST, "/users").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/users/check-username", "/users/check-email", "/users/search").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/users/check-username", "/users/check-email", "/users/search", "/users/batch", "/users/{id:\\d+}").permitAll()
 
                         // Group management endpoints
-                        .requestMatchers(HttpMethod.POST, "/groups", "/groups/add-members", "/groups/remove-member", "/groups/update", "/groups/transfer-admin", "/groups/promote-admin", "/groups/demote-admin", "/groups/join", "/groups/regenerate-code", "/groups/delete").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/groups/user", "/groups/detail").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/groups", "/groups/add-members", "/groups/remove-member", "/groups/update", "/groups/transfer-admin", "/groups/promote-admin", "/groups/demote-admin", "/groups/join", "/groups/join-requests/approve", "/groups/join-requests/reject", "/groups/regenerate-code", "/groups/delete").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/groups/user", "/groups/detail", "/groups/join-requests").permitAll()
+
+                        // Workspace management endpoints
+                        .requestMatchers(HttpMethod.POST, "/workspaces", "/workspaces/update", "/workspaces/add-admin", "/workspaces/remove-admin", "/workspaces/delete").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/workspaces/check-code", "/workspaces/user", "/workspaces/batch", "/workspaces/search", "/workspaces/{id:\\d+}").permitAll()
 
                         // Health check only (all other actuator endpoints denied)
                         .requestMatchers(HttpMethod.GET, "/actuator/health").permitAll()
