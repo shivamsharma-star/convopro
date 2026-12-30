@@ -70,10 +70,18 @@ public class WorkspaceService {
             throw new IllegalArgumentException("Workspace name is required");
         }
         String cleanCode = (workspaceCode == null || workspaceCode.trim().isEmpty())
-                ? generateCode()
+                ? generateCreatorCode(creatorId, name)
                 : normalizeCode(workspaceCode);
         if (workspaceRepo.existsByWorkspaceCodeIgnoreCase(cleanCode)) {
-            throw new IllegalArgumentException("Workspace ID '" + cleanCode + "' is already taken.");
+            String base = cleanCode;
+            int suffix = 2;
+            while (workspaceRepo.existsByWorkspaceCodeIgnoreCase(base + "-" + suffix)) {
+                suffix++;
+            }
+            if (workspaceCode != null && !workspaceCode.trim().isEmpty()) {
+                throw new IllegalArgumentException("Workspace ID '" + cleanCode + "' is already taken.");
+            }
+            cleanCode = base + "-" + suffix;
         }
 
         Set<Long> admins = new LinkedHashSet<>();
@@ -224,16 +232,27 @@ public class WorkspaceService {
         return ws;
     }
 
+    private String generateCreatorCode(Long creatorId, String name) {
+        String creatorPart = userRepo.findById(creatorId)
+                .map(User::getUsername)
+                .filter(u -> u != null && !u.isBlank())
+                .map(this::normalizeCode)
+                .orElse("U" + creatorId);
+        String nameSlug = (name == null ? "WS" : name.trim())
+                .replaceAll("[^A-Za-z0-9]+", "-")
+                .replaceAll("^-+|-+$", "")
+                .toUpperCase();
+        if (nameSlug.isEmpty()) nameSlug = "WS";
+        if (nameSlug.length() > 28) nameSlug = nameSlug.substring(0, 28).replaceAll("-+$", "");
+        String combined = creatorPart + "-" + nameSlug;
+        return combined.length() > 58 ? combined.substring(0, 58) : combined;
+    }
+
     private String normalizeCode(String raw) {
         return raw.trim()
                 .replaceFirst("^@+", "")
                 .replaceAll("[^A-Za-z0-9_\\-]", "_")
                 .toUpperCase();
-    }
-
-    private String generateCode() {
-        String raw = UUID.randomUUID().toString().replace("-", "").toUpperCase();
-        return "WS-" + raw.substring(0, 6);
     }
 
     private List<Long> parseAdminIds(String json) {
@@ -278,9 +297,11 @@ public class WorkspaceService {
 
     private Map<String, Object> buildDto(Workspace ws) {
         List<Long> adminIds = parseAdminIds(ws.getAdminIdsJson());
-        Map<Long, User> userMap = adminIds.isEmpty()
+        Set<Long> fetchIds = new LinkedHashSet<>(adminIds);
+        if (ws.getCreatedBy() != null) fetchIds.add(ws.getCreatedBy());
+        Map<Long, User> userMap = fetchIds.isEmpty()
                 ? Map.of()
-                : userRepo.findAllById(adminIds).stream()
+                : userRepo.findAllById(fetchIds).stream()
                         .collect(Collectors.toMap(User::getId, Function.identity()));
 
         List<Map<String, Object>> adminDtos = new ArrayList<>();
@@ -298,6 +319,24 @@ public class WorkspaceService {
             adminDtos.add(dto);
         }
 
+        // Main admin (creator) — visible to ALL users inside Workspace Profile!
+        Long mainAdminId = (ws.getCreatedBy() != null && ws.getCreatedBy() > 0)
+                ? ws.getCreatedBy()
+                : (adminIds.isEmpty() ? null : adminIds.get(0));
+        Map<String, Object> mainAdminDto = null;
+        if (mainAdminId != null) {
+            User mu = userMap.get(mainAdminId);
+            mainAdminDto = new LinkedHashMap<>();
+            mainAdminDto.put("userId", mainAdminId);
+            if (mu != null) {
+                mainAdminDto.put("username", mu.getUsername());
+                mainAdminDto.put("fullName", mu.getFullName());
+                mainAdminDto.put("profilePhoto", mu.getProfilePhoto());
+                mainAdminDto.put("profilePhotosJson", mu.getProfilePhotosJson());
+                mainAdminDto.put("isVerified", Boolean.TRUE.equals(mu.getIsVerified()));
+            }
+        }
+
         List<String> photos = normalizePhotos(ws.getAvatarPhotosJson(), ws.getAvatarUrl());
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -312,6 +351,7 @@ public class WorkspaceService {
         out.put("avatarPhotosJson", toJson(photos));
         out.put("adminIds", adminIds);
         out.put("admins", adminDtos);
+        if (mainAdminDto != null) out.put("mainAdmin", mainAdminDto);
         out.put("createdBy", ws.getCreatedBy());
         out.put("createdAt", ws.getCreatedAt() == null ? null : ws.getCreatedAt().toString());
         out.put("updatedAt", ws.getUpdatedAt() == null ? null : ws.getUpdatedAt().toString());
