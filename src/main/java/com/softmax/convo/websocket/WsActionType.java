@@ -15,8 +15,9 @@ public enum WsActionType {
     REACTION,         // normal reaction on message
     LIVE_REACTION,    // live AI/manual floating reaction
     TYPING,           // typing indicator
-    ACK_DELIVERED,    // receiver persisted message (1 tick)
-    ACK_SEEN,         // receiver read message (2 ticks)
+    ACK_SENT,         // server persisted message (1 grey tick like WhatsApp)
+    ACK_DELIVERED,    // receiver persisted message via WS/FCM/bg sync (2 grey ticks)
+    ACK_SEEN,         // receiver read message (2 blue ticks)
     ACK_EVENT,        // receiver explicitly persisted a guaranteed WS envelope (deletes from temp_messages)
     SYNC_PENDING,     // client requests replay of unacked temp_messages
     PING,             // keepalive ping
@@ -31,6 +32,10 @@ public enum WsActionType {
     GROUP_SCREENSHOT_TAKEN, // notify group when a member takes a screenshot
     GROUP_TYPING,           // ephemeral typing indicator in group
     ACK_GROUP_EVENT,        // member persisted a group envelope (row deleted when ALL members ACK)
+
+    // ===================== WORKSPACES =====================
+    WORKSPACE_MESSAGE,      // customer <-> workspace multi-admin inbox message
+    WORKSPACE_EVENT,        // workspace updated / admin added / removed / deleted
 
     // ===================== PRESENCE =====================
     USER_ONLINE,

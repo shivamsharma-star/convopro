@@ -25,6 +25,8 @@ public interface TempMessageRepository
             String messageId
     );
 
+    Optional<TempMessageEntity> findFirstByEventId(String eventId);
+
     Optional<TempMessageEntity> findFirstByGroupIdAndActionAndMessageId(
             Long groupId,
             String action,

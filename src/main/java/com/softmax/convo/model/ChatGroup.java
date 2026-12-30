@@ -49,6 +49,12 @@ public class ChatGroup {
     @Column(columnDefinition = "TEXT")
     private String adminIdsJson;
 
+    /** When false, join code is disabled and no new members can join via code. */
+    private Boolean allowCodeJoin = true;
+
+    /** When true, joining via code creates a pending request for admin approval first. */
+    private Boolean requireAdminApproval = true;
+
     @Column(nullable = false)
     private LocalDateTime createdAt = LocalDateTime.now();
 

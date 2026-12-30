@@ -16,6 +16,16 @@ public class UserService {
         this.userRepository = userRepository;
     }
 
+    public Optional<User> findById(Long id) {
+        if (id == null) return Optional.empty();
+        return userRepository.findById(id);
+    }
+
+    public List<User> findAllByIds(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) return List.of();
+        return userRepository.findAllById(ids);
+    }
+
     public Optional<User> findByEmail(String email) {
         return userRepository.findByEmailIgnoreCase(email);
     }

@@ -13,6 +13,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.socket.*;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.*;
@@ -43,19 +44,22 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     private final LastSeenService lastSeenService;
     private final FcmService fcmService;
     private final GroupService groupService;
+    private final com.softmax.convo.service.WorkspaceService workspaceService;
 
     public ChatWebSocketHandler(
             ObjectMapper mapper,
             TempMessageService tempService,
             LastSeenService lastSeenService,
             FcmService fcmService,
-            GroupService groupService
+            GroupService groupService,
+            com.softmax.convo.service.WorkspaceService workspaceService
     ) {
         this.mapper = mapper;
         this.tempService = tempService;
         this.lastSeenService = lastSeenService;
         this.fcmService = fcmService;
         this.groupService = groupService;
+        this.workspaceService = workspaceService;
     }
 
     @PreDestroy
@@ -180,14 +184,15 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             String eventId = getString(payload, "eventId");
             String messageId = getString(payload, "messageId");
             Long groupId = getLong(payload, "groupId");
-            if (groupId != null) {
-                if (eventId != null && !eventId.isBlank()) {
+            // CRITICAL: Always try deleting a direct row targeting sessionUserId FIRST
+            // (forwarded group ACK_DELIVERED / ACK_SEEN envelopes are stored as direct rows!).
+            if (eventId != null && !eventId.isBlank()) {
+                boolean clearedDirect = tempService.acknowledgeEvent(sessionUserId, eventId);
+                if (!clearedDirect && groupId != null) {
                     tempService.acknowledgeGroupEvent(sessionUserId, eventId);
-                } else if (messageId != null && !messageId.isBlank()) {
-                    tempService.acknowledgeGroupMessageDelivered(sessionUserId, groupId, messageId);
                 }
-            } else if (eventId != null && !eventId.isBlank()) {
-                tempService.acknowledgeEvent(sessionUserId, eventId);
+            } else if (groupId != null && messageId != null && !messageId.isBlank()) {
+                tempService.acknowledgeGroupMessageDelivered(sessionUserId, groupId, messageId);
             } else if (messageId != null && !messageId.isBlank()) {
                 tempService.acknowledgeNewMessageDelivered(sessionUserId, messageId);
             }
@@ -236,7 +241,78 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             if (action == WsActionType.GROUP_MESSAGE) {
                 groupService.touchUpdatedAt(groupId);
             }
-            persistAndDeliverGroup(ws, payload, groupId, sessionUserId, recipients);
+            persistAndDeliverGroup(session, ws, payload, groupId, sessionUserId, recipients);
+            return;
+        }
+
+        // ================= WORKSPACE EVENTS & MESSAGES =================
+        // Stored per-recipient using direct temp_messages rows (zero collision with groupId!).
+        // - Customer -> Workspace: delivered to ALL workspace admins.
+        // - Admin -> Customer inside Workspace: delivered to customer + synced to other admins.
+        if (action == WsActionType.WORKSPACE_MESSAGE || action == WsActionType.WORKSPACE_EVENT) {
+            Long workspaceId = getLong(payload, "workspaceId");
+            if (workspaceId == null) return;
+            List<Long> adminIds = workspaceService.getAdminIds(workspaceId);
+            boolean senderIsAdmin = adminIds.contains(sessionUserId);
+            payload.put("senderId", sessionUserId);
+            payload.put("workspaceId", workspaceId);
+
+            if (action == WsActionType.WORKSPACE_EVENT) {
+                if (!senderIsAdmin) return;
+                Set<Long> targets = new LinkedHashSet<>(adminIds);
+                for (Long extraId : getLongList(payload, "extraRecipientIds")) {
+                    if (extraId != null) targets.add(extraId);
+                }
+                targets.remove(sessionUserId);
+                for (Long rid : targets) {
+                    Map<String, Object> copy = new HashMap<>(payload);
+                    copy.remove("eventId");
+                    copy.put("receiverId", rid);
+                    WebSocketSession s = ONLINE_USERS.get(rid);
+                    boolean online = s != null && s.isOpen();
+                    persistAndDeliver(null, new WsPayload(action.name(), copy), copy, rid, s, online, true);
+                }
+                return;
+            }
+
+            // WORKSPACE_MESSAGE
+            Long customerId = getLong(payload, "customerId");
+            if (customerId == null || customerId <= 0) {
+                customerId = senderIsAdmin ? getLong(payload, "receiverId") : sessionUserId;
+            }
+            if (customerId == null || customerId <= 0) return;
+            payload.put("customerId", customerId);
+            payload.put("fromAdmin", senderIsAdmin);
+            workspaceService.touchUpdatedAt(workspaceId);
+
+            Set<Long> targets = new LinkedHashSet<>();
+            if (senderIsAdmin) {
+                targets.add(customerId);
+                targets.addAll(adminIds);
+            } else {
+                targets.addAll(adminIds);
+            }
+            targets.remove(sessionUserId);
+
+            String messageId = getString(payload, "messageId");
+            // Immediately confirm ACK_SENT to sender (1 grey tick!)
+            if (messageId != null && !messageId.isBlank()) {
+                Map<String, Object> ackPayload = new LinkedHashMap<>();
+                ackPayload.put("messageId", messageId);
+                ackPayload.put("workspaceId", workspaceId);
+                ackPayload.put("customerId", customerId);
+                ackPayload.put("serverTimestamp", Instant.now().toString());
+                sendSafe(session, toJson(new WsPayload(WsActionType.ACK_SENT.name(), ackPayload)));
+            }
+
+            for (Long rid : targets) {
+                Map<String, Object> copy = new HashMap<>(payload);
+                copy.remove("eventId");
+                copy.put("receiverId", rid);
+                WebSocketSession s = ONLINE_USERS.get(rid);
+                boolean online = s != null && s.isOpen();
+                persistAndDeliver(null, new WsPayload(action.name(), copy), copy, rid, s, online, true);
+            }
             return;
         }
 
@@ -267,7 +343,7 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         if (isCallAction(action)) {
             if (action == WsActionType.CALL_MISSED) {
                 // Guaranteed missed-call notification (persist-before-deliver).
-                persistAndDeliver(ws, payload, receiverId, receiver, receiverOnline, true);
+                persistAndDeliver(session, ws, payload, receiverId, receiver, receiverOnline, true);
                 return;
             }
 
@@ -299,29 +375,47 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             String messageId = getString(payload, "messageId");
             String ackedEventId = getString(payload, "eventId");
             Long groupId = getLong(payload, "groupId");
+            Long targetSenderId = receiverId;
+
+            if (groupId != null && (targetSenderId == null || targetSenderId <= 0)) {
+                targetSenderId = tempService.findGroupMessageSenderId(ackedEventId, groupId, messageId);
+            }
 
             // Confirm receipt for the acknowledging user FIRST so their pending row is cleared.
-            if (action == WsActionType.ACK_DELIVERED) {
-                if (groupId != null) {
-                    if (ackedEventId != null && !ackedEventId.isBlank()) {
-                        tempService.acknowledgeGroupEvent(sessionUserId, ackedEventId);
-                    } else if (messageId != null && !messageId.isBlank()) {
-                        tempService.acknowledgeGroupMessageDelivered(sessionUserId, groupId, messageId);
-                    }
-                } else {
-                    if (ackedEventId != null && !ackedEventId.isBlank()) {
-                        tempService.acknowledgeEvent(sessionUserId, ackedEventId);
-                    }
-                    if (messageId != null && !messageId.isBlank()) {
-                        tempService.acknowledgeNewMessageDelivered(sessionUserId, messageId);
-                    }
+            if (groupId != null) {
+                if (ackedEventId != null && !ackedEventId.isBlank()) {
+                    tempService.acknowledgeGroupEvent(sessionUserId, ackedEventId);
+                } else if (messageId != null && !messageId.isBlank()) {
+                    tempService.acknowledgeGroupMessageDelivered(sessionUserId, groupId, messageId);
                 }
+            } else {
+                if (ackedEventId != null && !ackedEventId.isBlank()) {
+                    tempService.acknowledgeEvent(sessionUserId, ackedEventId);
+                }
+                if (messageId != null && !messageId.isBlank()) {
+                    tempService.acknowledgeNewMessageDelivered(sessionUserId, messageId);
+                }
+            }
+
+            if (targetSenderId == null || targetSenderId <= 0 || targetSenderId.equals(sessionUserId)) {
+                return;
+            }
+
+            // Stamp authoritative server UTC timestamp so both devices show consistent times.
+            String serverNow = Instant.now().toString();
+            payload.put("senderId", sessionUserId);
+            payload.put("receiverId", targetSenderId);
+            payload.put("serverTimestamp", serverNow);
+            if (!payload.containsKey("timestamp") || payload.get("timestamp") == null) {
+                payload.put("timestamp", serverNow);
             }
 
             // Forward the ACK reliably to the original sender (persisted until sender sends ACK_EVENT).
             payload.remove("eventId"); // assign fresh eventId for the forwarded ACK envelope
             ws.setPayload(payload);
-            persistAndDeliver(ws, payload, receiverId, receiver, receiverOnline, false);
+            WebSocketSession targetSenderSession = ONLINE_USERS.get(targetSenderId);
+            boolean targetSenderOnline = targetSenderSession != null && targetSenderSession.isOpen();
+            persistAndDeliver(null, ws, payload, targetSenderId, targetSenderSession, targetSenderOnline, false);
             return;
         }
 
@@ -329,7 +423,8 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         // NEW_MESSAGE, EDIT_MESSAGE, DELETE_MESSAGE, DELETE_CHAT,
         // ADVANCE_PRIVACY, BLOCK_USER, UNBLOCK_USER, REACTION
         // (Zero server-side block list or privacy state — pure store-and-forward protocol!)
-        persistAndDeliver(ws, payload, receiverId, receiver, receiverOnline, true);
+        payload.put("senderId", sessionUserId);
+        persistAndDeliver(session, ws, payload, receiverId, receiver, receiverOnline, true);
     }
 
     // ================= DISCONNECT =================
@@ -369,6 +464,7 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     // ================= GUARANTEED STORE-AND-FORWARD (1-to-1) =================
 
     private void persistAndDeliver(
+            WebSocketSession senderSession,
             WsPayload ws,
             Map<String, Object> payload,
             Long receiverId,
@@ -403,6 +499,18 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         String storedEventId = stored.getEventId();
         String storedJson = stored.getPayloadJson();
 
+        WsActionType action = WsActionType.valueOf(ws.getAction());
+
+        // 1b. Immediately confirm server receipt to sender (1 grey tick like WhatsApp!)
+        if (action == WsActionType.NEW_MESSAGE && senderSession != null && messageId != null && !messageId.isBlank()) {
+            Map<String, Object> ackPayload = new LinkedHashMap<>();
+            ackPayload.put("messageId", messageId);
+            ackPayload.put("receiverId", receiverId);
+            ackPayload.put("eventId", storedEventId);
+            ackPayload.put("serverTimestamp", Instant.now().toString());
+            sendSafe(senderSession, toJson(new WsPayload(WsActionType.ACK_SENT.name(), ackPayload)));
+        }
+
         // 2. Try live foreground WS delivery (never delete until client ACKs!)
         boolean deliveredToSocket = false;
         if (receiverOnline && receiver != null) {
@@ -416,7 +524,6 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
 
         if (!allowFcm) return;
 
-        WsActionType action = WsActionType.valueOf(ws.getAction());
         Map<String, Object> fcmPayload = new HashMap<>(payload);
         fcmPayload.put("eventId", storedEventId);
 
@@ -455,13 +562,28 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     // ================= GUARANTEED STORE-ONCE-DELIVER-ALL (GROUPS) =================
 
     private void persistAndDeliverGroup(
+            WebSocketSession senderSession,
             WsPayload ws,
             Map<String, Object> payload,
             Long groupId,
             Long senderId,
             List<Long> recipients
     ) {
-        if (recipients.isEmpty()) return;
+        WsActionType action = WsActionType.valueOf(ws.getAction());
+        String messageId = getString(payload, "messageId");
+
+        if (recipients.isEmpty()) {
+            // Solo group: still confirm server receipt so sender gets 1 grey tick.
+            if (action == WsActionType.GROUP_MESSAGE && senderSession != null && messageId != null && !messageId.isBlank()) {
+                Map<String, Object> ackPayload = new LinkedHashMap<>();
+                ackPayload.put("messageId", messageId);
+                ackPayload.put("groupId", groupId);
+                ackPayload.put("recipientIds", List.of());
+                ackPayload.put("serverTimestamp", Instant.now().toString());
+                sendSafe(senderSession, toJson(new WsPayload(WsActionType.ACK_SENT.name(), ackPayload)));
+            }
+            return;
+        }
 
         String existingEventId = getString(payload, "eventId");
         String eventId = (existingEventId != null && !existingEventId.isBlank())
@@ -471,7 +593,6 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         payload.put("groupId", groupId);
         ws.setPayload(payload);
 
-        String messageId = getString(payload, "messageId");
         String json = toJson(ws);
 
         TempMessageEntity entity = new TempMessageEntity();
@@ -489,7 +610,16 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         String storedEventId = stored.getEventId();
         String storedJson = stored.getPayloadJson();
 
-        WsActionType action = WsActionType.valueOf(ws.getAction());
+        // 1b. Immediately confirm server receipt to sender (1 grey tick like WhatsApp!)
+        if (action == WsActionType.GROUP_MESSAGE && senderSession != null && messageId != null && !messageId.isBlank()) {
+            Map<String, Object> ackPayload = new LinkedHashMap<>();
+            ackPayload.put("messageId", messageId);
+            ackPayload.put("groupId", groupId);
+            ackPayload.put("eventId", storedEventId);
+            ackPayload.put("recipientIds", recipients);
+            ackPayload.put("serverTimestamp", Instant.now().toString());
+            sendSafe(senderSession, toJson(new WsPayload(WsActionType.ACK_SENT.name(), ackPayload)));
+        }
 
         // 2. Deliver to every member (live WS if online, else FCM wake-up).
         // Parent row stays in temp_messages until EVERY member sends ACK_GROUP_EVENT!

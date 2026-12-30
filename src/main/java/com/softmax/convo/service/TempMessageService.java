@@ -200,6 +200,27 @@ public class TempMessageService {
     }
 
     /**
+     * Looks up the original sender of a group message before clearing the recipient's
+     * pending delivery row (safe fallback if receiverId is omitted on ACK_DELIVERED / ACK_SEEN).
+     */
+    public Long findGroupMessageSenderId(String eventId, Long groupId, String messageId) {
+        if (eventId != null && !eventId.isBlank()) {
+            Optional<TempMessageEntity> byEvent = repo.findFirstByEventId(eventId);
+            if (byEvent.isPresent() && byEvent.get().getSenderId() != null) {
+                return byEvent.get().getSenderId();
+            }
+        }
+        if (groupId != null && messageId != null && !messageId.isBlank()) {
+            Optional<TempMessageEntity> byMsg =
+                    repo.findFirstByGroupIdAndActionAndMessageId(groupId, "GROUP_MESSAGE", messageId);
+            if (byMsg.isPresent() && byMsg.get().getSenderId() != null) {
+                return byMsg.get().getSenderId();
+            }
+        }
+        return null;
+    }
+
+    /**
      * Fallback ACK for a group message using (groupId, messageId).
      */
     @Transactional

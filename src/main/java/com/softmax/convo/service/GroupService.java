@@ -3,9 +3,11 @@ package com.softmax.convo.service;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.softmax.convo.model.ChatGroup;
+import com.softmax.convo.model.GroupJoinRequest;
 import com.softmax.convo.model.GroupMember;
 import com.softmax.convo.model.User;
 import com.softmax.convo.repository.ChatGroupRepository;
+import com.softmax.convo.repository.GroupJoinRequestRepository;
 import com.softmax.convo.repository.GroupMemberRepository;
 import com.softmax.convo.repository.UserRepository;
 import jakarta.transaction.Transactional;
@@ -23,6 +25,7 @@ public class GroupService {
 
     private final ChatGroupRepository groupRepo;
     private final GroupMemberRepository memberRepo;
+    private final GroupJoinRequestRepository joinRequestRepo;
     private final UserRepository userRepo;
     private final TempMessageService tempService;
     private final ObjectMapper mapper;
@@ -30,12 +33,14 @@ public class GroupService {
     public GroupService(
             ChatGroupRepository groupRepo,
             GroupMemberRepository memberRepo,
+            GroupJoinRequestRepository joinRequestRepo,
             UserRepository userRepo,
             TempMessageService tempService,
             ObjectMapper mapper
     ) {
         this.groupRepo = groupRepo;
         this.memberRepo = memberRepo;
+        this.joinRequestRepo = joinRequestRepo;
         this.userRepo = userRepo;
         this.tempService = tempService;
         this.mapper = mapper;
@@ -197,17 +202,118 @@ public class GroupService {
             groupRepo.save(group);
         }
 
-        if (!memberRepo.existsByGroupIdAndUserId(group.getId(), userId)) {
+        // If admin turned OFF adding new members via code, reject immediately!
+        if (Boolean.FALSE.equals(group.getAllowCodeJoin())) {
+            throw new SecurityException("Admin has disabled adding new members with code.");
+        }
+
+        if (memberRepo.existsByGroupIdAndUserId(group.getId(), userId)) {
+            return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(group.getId()));
+        }
+
+        // Admin approval required by default when joining via code!
+        boolean approvalRequired = !Boolean.FALSE.equals(group.getRequireAdminApproval());
+        if (approvalRequired) {
+            GroupJoinRequest req = joinRequestRepo
+                    .findByGroupIdAndUserId(group.getId(), userId)
+                    .orElseGet(GroupJoinRequest::new);
+            req.setGroupId(group.getId());
+            req.setUserId(userId);
+            req.setStatus(GroupJoinRequest.STATUS_PENDING);
+            req.setRequestedAt(LocalDateTime.now());
+            joinRequestRepo.save(req);
+
+            Map<String, Object> pendingRes = new LinkedHashMap<>();
+            pendingRes.put("pendingApproval", true);
+            pendingRes.put("groupId", group.getId());
+            pendingRes.put("groupName", group.getName());
+            pendingRes.put("adminIds", getEffectiveAdminIds(group));
+            pendingRes.put("message", "Join request sent! Waiting for group admin approval.");
+            return pendingRes;
+        }
+
+        GroupMember gm = new GroupMember();
+        gm.setGroupId(group.getId());
+        gm.setUserId(userId);
+        gm.setRole(GroupMember.ROLE_MEMBER);
+        gm.setJoinedAt(LocalDateTime.now());
+        memberRepo.save(gm);
+        group.setUpdatedAt(LocalDateTime.now());
+        groupRepo.save(group);
+        return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(group.getId()));
+    }
+
+    public List<Map<String, Object>> getPendingJoinRequests(Long groupId, Long requesterId) {
+        requireAdmin(groupId, requesterId);
+        List<GroupJoinRequest> requests = joinRequestRepo
+                .findByGroupIdAndStatusOrderByRequestedAtAsc(
+                        groupId, GroupJoinRequest.STATUS_PENDING
+                );
+        if (requests.isEmpty()) return List.of();
+        Set<Long> uids = requests.stream()
+                .map(GroupJoinRequest::getUserId)
+                .collect(Collectors.toSet());
+        Map<Long, User> userMap = userRepo.findAllById(uids).stream()
+                .collect(Collectors.toMap(User::getId, Function.identity()));
+
+        List<Map<String, Object>> out = new ArrayList<>(requests.size());
+        for (GroupJoinRequest r : requests) {
+            User u = userMap.get(r.getUserId());
+            Map<String, Object> dto = new LinkedHashMap<>();
+            dto.put("id", r.getId());
+            dto.put("groupId", r.getGroupId());
+            dto.put("userId", r.getUserId());
+            dto.put("status", r.getStatus());
+            dto.put("requestedAt", r.getRequestedAt().toString());
+            if (u != null) {
+                dto.put("username", u.getUsername());
+                dto.put("fullName", u.getFullName());
+                dto.put("profilePhoto", u.getProfilePhoto());
+                dto.put("profilePhotosJson", u.getProfilePhotosJson());
+                dto.put("isVerified", Boolean.TRUE.equals(u.getIsVerified()));
+            }
+            out.add(dto);
+        }
+        return out;
+    }
+
+    @Transactional
+    public Map<String, Object> approveJoinRequest(
+            Long groupId,
+            Long requesterId,
+            Long targetUserId
+    ) {
+        ChatGroup group = requireAdmin(groupId, requesterId);
+        if (!memberRepo.existsByGroupIdAndUserId(groupId, targetUserId)) {
+            if (!userRepo.existsById(targetUserId)) {
+                throw new IllegalArgumentException("User not found");
+            }
             GroupMember gm = new GroupMember();
-            gm.setGroupId(group.getId());
-            gm.setUserId(userId);
+            gm.setGroupId(groupId);
+            gm.setUserId(targetUserId);
             gm.setRole(GroupMember.ROLE_MEMBER);
             gm.setJoinedAt(LocalDateTime.now());
             memberRepo.save(gm);
             group.setUpdatedAt(LocalDateTime.now());
             groupRepo.save(group);
         }
-        return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(group.getId()));
+        joinRequestRepo.deleteByGroupIdAndUserId(groupId, targetUserId);
+        return buildGroupDto(group, memberRepo.findByGroupIdOrderByJoinedAtAsc(groupId));
+    }
+
+    @Transactional
+    public Map<String, Object> rejectJoinRequest(
+            Long groupId,
+            Long requesterId,
+            Long targetUserId
+    ) {
+        requireAdmin(groupId, requesterId);
+        joinRequestRepo.deleteByGroupIdAndUserId(groupId, targetUserId);
+        return Map.of(
+                "rejected", true,
+                "groupId", groupId,
+                "targetUserId", targetUserId
+        );
     }
 
     @Transactional
@@ -260,7 +366,9 @@ public class GroupService {
             String name,
             String description,
             String avatarUrl,
-            String avatarPhotosJson
+            String avatarPhotosJson,
+            Boolean allowCodeJoin,
+            Boolean requireAdminApproval
     ) {
         ChatGroup group = requireAdmin(groupId, requesterId);
         if (name != null && !name.trim().isEmpty()) {
@@ -268,6 +376,12 @@ public class GroupService {
         }
         if (description != null) {
             group.setDescription(description.trim());
+        }
+        if (allowCodeJoin != null) {
+            group.setAllowCodeJoin(allowCodeJoin);
+        }
+        if (requireAdminApproval != null) {
+            group.setRequireAdminApproval(requireAdminApproval);
         }
         if (avatarPhotosJson != null || avatarUrl != null) {
             List<String> photos = normalizePhotos(
@@ -366,6 +480,7 @@ public class GroupService {
     public void deleteGroup(Long groupId, Long requesterId) {
         ChatGroup group = requireAdmin(groupId, requesterId);
         tempService.cleanupDeletedGroup(groupId);
+        joinRequestRepo.deleteByGroupId(groupId);
         memberRepo.deleteByGroupId(groupId);
         groupRepo.delete(group);
     }
@@ -491,6 +606,9 @@ public class GroupService {
         out.put("avatarUrl", photos.isEmpty() ? group.getAvatarUrl() : photos.get(0));
         out.put("avatarPhotosJson", toJson(photos));
         out.put("inviteLink", group.getInviteLink());
+        out.put("allowCodeJoin", !Boolean.FALSE.equals(group.getAllowCodeJoin()));
+        out.put("requireAdminApproval", !Boolean.FALSE.equals(group.getRequireAdminApproval()));
+        out.put("pendingRequestCount", joinRequestRepo.countByGroupIdAndStatus(group.getId(), GroupJoinRequest.STATUS_PENDING));
         out.put("adminId", group.getAdminId());
         out.put("adminIds", adminIds);
         out.put("createdAt", group.getCreatedAt().toString());

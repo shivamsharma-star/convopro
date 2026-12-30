@@ -55,6 +55,20 @@ public class UserController {
         return userService.save(incoming);
     }
 
+    // Fetch single user profile by numeric ID (always returns latest DP, Convo ID, bio — even if searchable=false)
+    @GetMapping("/{id:\\d+}")
+    public ResponseEntity<User> getUserById(@PathVariable Long id) {
+        return userService.findById(id)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.notFound().build());
+    }
+
+    // Batch fetch user profiles by IDs (comma-separated, e.g. /users/batch?ids=1,2,3)
+    @GetMapping("/batch")
+    public List<User> getUsersByIds(@RequestParam List<Long> ids) {
+        return userService.findAllByIds(ids);
+    }
+
     // Username availability
     @GetMapping("/check-username")
     public boolean isUsernameAvailable(@RequestParam String username) {

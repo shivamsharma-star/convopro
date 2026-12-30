@@ -1,0 +1,320 @@
+package com.softmax.convo.service;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.softmax.convo.model.User;
+import com.softmax.convo.model.Workspace;
+import com.softmax.convo.repository.UserRepository;
+import com.softmax.convo.repository.WorkspaceRepository;
+import jakarta.transaction.Transactional;
+import org.springframework.stereotype.Service;
+
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+@Service
+public class WorkspaceService {
+
+    public static final int MAX_PHOTOS = 5;
+
+    private final WorkspaceRepository workspaceRepo;
+    private final UserRepository userRepo;
+    private final ObjectMapper mapper;
+
+    public WorkspaceService(
+            WorkspaceRepository workspaceRepo,
+            UserRepository userRepo,
+            ObjectMapper mapper
+    ) {
+        this.workspaceRepo = workspaceRepo;
+        this.userRepo = userRepo;
+        this.mapper = mapper;
+    }
+
+    public boolean isCodeAvailable(String code) {
+        if (code == null || code.trim().isEmpty()) return false;
+        return !workspaceRepo.existsByWorkspaceCodeIgnoreCase(normalizeCode(code));
+    }
+
+    public boolean isAdmin(Long workspaceId, Long userId) {
+        if (workspaceId == null || userId == null) return false;
+        return workspaceRepo.findById(workspaceId)
+                .map(w -> parseAdminIds(w.getAdminIdsJson()).contains(userId))
+                .orElse(false);
+    }
+
+    public List<Long> getAdminIds(Long workspaceId) {
+        if (workspaceId == null) return List.of();
+        return workspaceRepo.findById(workspaceId)
+                .map(w -> parseAdminIds(w.getAdminIdsJson()))
+                .orElse(List.of());
+    }
+
+    @Transactional
+    public Map<String, Object> createWorkspace(
+            Long creatorId,
+            String workspaceCode,
+            String name,
+            String category,
+            String location,
+            String about,
+            String extraInfo,
+            String avatarUrl,
+            String avatarPhotosJson,
+            Collection<Long> extraAdminIds
+    ) {
+        if (creatorId == null) throw new IllegalArgumentException("creatorId is required");
+        if (name == null || name.trim().isEmpty()) {
+            throw new IllegalArgumentException("Workspace name is required");
+        }
+        String cleanCode = (workspaceCode == null || workspaceCode.trim().isEmpty())
+                ? generateCode()
+                : normalizeCode(workspaceCode);
+        if (workspaceRepo.existsByWorkspaceCodeIgnoreCase(cleanCode)) {
+            throw new IllegalArgumentException("Workspace ID '" + cleanCode + "' is already taken.");
+        }
+
+        Set<Long> admins = new LinkedHashSet<>();
+        admins.add(creatorId);
+        if (extraAdminIds != null) {
+            for (Long id : extraAdminIds) {
+                if (id != null && userRepo.existsById(id)) {
+                    admins.add(id);
+                }
+            }
+        }
+
+        List<String> photos = normalizePhotos(avatarPhotosJson, avatarUrl);
+        LocalDateTime now = LocalDateTime.now();
+
+        Workspace ws = new Workspace();
+        ws.setWorkspaceCode(cleanCode);
+        ws.setName(name.trim());
+        ws.setCategory(category == null ? "" : category.trim());
+        ws.setLocation(location == null ? "" : location.trim());
+        ws.setAbout(about == null ? "" : about.trim());
+        ws.setExtraInfo(extraInfo == null ? "" : extraInfo.trim());
+        ws.setAvatarUrl(photos.isEmpty() ? "" : photos.get(0));
+        ws.setAvatarPhotosJson(toJson(photos));
+        ws.setAdminIdsJson(toJson(new ArrayList<>(admins)));
+        ws.setCreatedBy(creatorId);
+        ws.setCreatedAt(now);
+        ws.setUpdatedAt(now);
+
+        Workspace saved = workspaceRepo.save(ws);
+        return buildDto(saved);
+    }
+
+    public List<Map<String, Object>> getWorkspacesForAdmin(Long userId) {
+        if (userId == null) return List.of();
+        List<Workspace> all = workspaceRepo.findAll();
+        List<Workspace> mine = all.stream()
+                .filter(w -> parseAdminIds(w.getAdminIdsJson()).contains(userId))
+                .sorted(Comparator.comparing(Workspace::getUpdatedAt, Comparator.nullsLast(Comparator.reverseOrder())))
+                .toList();
+        return mine.stream().map(this::buildDto).toList();
+    }
+
+    public Map<String, Object> getWorkspaceById(Long id) {
+        Workspace ws = workspaceRepo.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Workspace not found"));
+        return buildDto(ws);
+    }
+
+    public List<Map<String, Object>> getWorkspacesByIds(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) return List.of();
+        return workspaceRepo.findByIdInOrderByUpdatedAtDesc(ids).stream()
+                .map(this::buildDto)
+                .toList();
+    }
+
+    public List<Map<String, Object>> searchWorkspaces(String keyword) {
+        if (keyword == null || keyword.trim().isEmpty()) return List.of();
+        String k = keyword.trim().replaceFirst("^@+", "");
+        return workspaceRepo
+                .findByWorkspaceCodeContainingIgnoreCaseOrNameContainingIgnoreCaseOrCategoryContainingIgnoreCaseOrLocationContainingIgnoreCase(
+                        k, k, k, k
+                )
+                .stream()
+                .map(this::buildDto)
+                .toList();
+    }
+
+    @Transactional
+    public Map<String, Object> updateWorkspace(
+            Long workspaceId,
+            Long requesterId,
+            String name,
+            String category,
+            String location,
+            String about,
+            String extraInfo,
+            String avatarUrl,
+            String avatarPhotosJson
+    ) {
+        Workspace ws = requireAdmin(workspaceId, requesterId);
+        if (name != null && !name.trim().isEmpty()) ws.setName(name.trim());
+        if (category != null) ws.setCategory(category.trim());
+        if (location != null) ws.setLocation(location.trim());
+        if (about != null) ws.setAbout(about.trim());
+        if (extraInfo != null) ws.setExtraInfo(extraInfo.trim());
+        if (avatarPhotosJson != null || avatarUrl != null) {
+            List<String> photos = normalizePhotos(
+                    avatarPhotosJson != null ? avatarPhotosJson : ws.getAvatarPhotosJson(),
+                    avatarUrl
+            );
+            ws.setAvatarPhotosJson(toJson(photos));
+            ws.setAvatarUrl(photos.isEmpty() ? "" : photos.get(0));
+        }
+        ws.setUpdatedAt(LocalDateTime.now());
+        workspaceRepo.save(ws);
+        return buildDto(ws);
+    }
+
+    @Transactional
+    public Map<String, Object> addAdmin(Long workspaceId, Long requesterId, Long targetUserId) {
+        Workspace ws = requireAdmin(workspaceId, requesterId);
+        if (targetUserId == null || !userRepo.existsById(targetUserId)) {
+            throw new IllegalArgumentException("User not found");
+        }
+        Set<Long> admins = new LinkedHashSet<>(parseAdminIds(ws.getAdminIdsJson()));
+        admins.add(targetUserId);
+        ws.setAdminIdsJson(toJson(new ArrayList<>(admins)));
+        ws.setUpdatedAt(LocalDateTime.now());
+        workspaceRepo.save(ws);
+        return buildDto(ws);
+    }
+
+    @Transactional
+    public Map<String, Object> removeAdmin(Long workspaceId, Long requesterId, Long targetUserId) {
+        Workspace ws = requireAdmin(workspaceId, requesterId);
+        Set<Long> admins = new LinkedHashSet<>(parseAdminIds(ws.getAdminIdsJson()));
+        if (admins.size() <= 1 && admins.contains(targetUserId)) {
+            throw new IllegalArgumentException("Workspace must have at least one admin.");
+        }
+        admins.remove(targetUserId);
+        ws.setAdminIdsJson(toJson(new ArrayList<>(admins)));
+        ws.setUpdatedAt(LocalDateTime.now());
+        workspaceRepo.save(ws);
+        return buildDto(ws);
+    }
+
+    @Transactional
+    public void deleteWorkspace(Long workspaceId, Long requesterId) {
+        Workspace ws = requireAdmin(workspaceId, requesterId);
+        workspaceRepo.delete(ws);
+    }
+
+    @Transactional
+    public void touchUpdatedAt(Long workspaceId) {
+        workspaceRepo.findById(workspaceId).ifPresent(ws -> {
+            ws.setUpdatedAt(LocalDateTime.now());
+            workspaceRepo.save(ws);
+        });
+    }
+
+    private Workspace requireAdmin(Long workspaceId, Long requesterId) {
+        Workspace ws = workspaceRepo.findById(workspaceId)
+                .orElseThrow(() -> new IllegalArgumentException("Workspace not found"));
+        if (!parseAdminIds(ws.getAdminIdsJson()).contains(requesterId)) {
+            throw new SecurityException("Only workspace admin can perform this action");
+        }
+        return ws;
+    }
+
+    private String normalizeCode(String raw) {
+        return raw.trim()
+                .replaceFirst("^@+", "")
+                .replaceAll("[^A-Za-z0-9_\\-]", "_")
+                .toUpperCase();
+    }
+
+    private String generateCode() {
+        String raw = UUID.randomUUID().toString().replace("-", "").toUpperCase();
+        return "WS-" + raw.substring(0, 6);
+    }
+
+    private List<Long> parseAdminIds(String json) {
+        if (json == null || json.isBlank()) return List.of();
+        try {
+            List<Long> parsed = mapper.readValue(json, new TypeReference<List<Long>>() {});
+            return parsed == null ? List.of() : parsed.stream().filter(Objects::nonNull).toList();
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private List<String> normalizePhotos(String json, String primaryUrl) {
+        List<String> list = new ArrayList<>();
+        if (json != null && !json.isBlank()) {
+            try {
+                List<String> parsed = mapper.readValue(json, new TypeReference<List<String>>() {});
+                if (parsed != null) {
+                    for (String s : parsed) {
+                        if (s != null && !s.isBlank() && !list.contains(s.trim())) {
+                            list.add(s.trim());
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        if (primaryUrl != null && !primaryUrl.isBlank()) {
+            String p = primaryUrl.trim();
+            list.remove(p);
+            list.add(0, p);
+        }
+        return list.size() > MAX_PHOTOS ? list.subList(0, MAX_PHOTOS) : list;
+    }
+
+    private String toJson(Object value) {
+        try {
+            return mapper.writeValueAsString(value);
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    private Map<String, Object> buildDto(Workspace ws) {
+        List<Long> adminIds = parseAdminIds(ws.getAdminIdsJson());
+        Map<Long, User> userMap = adminIds.isEmpty()
+                ? Map.of()
+                : userRepo.findAllById(adminIds).stream()
+                        .collect(Collectors.toMap(User::getId, Function.identity()));
+
+        List<Map<String, Object>> adminDtos = new ArrayList<>();
+        for (Long uid : adminIds) {
+            User u = userMap.get(uid);
+            Map<String, Object> dto = new LinkedHashMap<>();
+            dto.put("userId", uid);
+            if (u != null) {
+                dto.put("username", u.getUsername());
+                dto.put("fullName", u.getFullName());
+                dto.put("profilePhoto", u.getProfilePhoto());
+                dto.put("profilePhotosJson", u.getProfilePhotosJson());
+                dto.put("isVerified", Boolean.TRUE.equals(u.getIsVerified()));
+            }
+            adminDtos.add(dto);
+        }
+
+        List<String> photos = normalizePhotos(ws.getAvatarPhotosJson(), ws.getAvatarUrl());
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("id", ws.getId());
+        out.put("workspaceCode", ws.getWorkspaceCode());
+        out.put("name", ws.getName());
+        out.put("category", ws.getCategory() == null ? "" : ws.getCategory());
+        out.put("location", ws.getLocation() == null ? "" : ws.getLocation());
+        out.put("about", ws.getAbout() == null ? "" : ws.getAbout());
+        out.put("extraInfo", ws.getExtraInfo() == null ? "" : ws.getExtraInfo());
+        out.put("avatarUrl", photos.isEmpty() ? "" : photos.get(0));
+        out.put("avatarPhotosJson", toJson(photos));
+        out.put("adminIds", adminIds);
+        out.put("admins", adminDtos);
+        out.put("createdBy", ws.getCreatedBy());
+        out.put("createdAt", ws.getCreatedAt() == null ? null : ws.getCreatedAt().toString());
+        out.put("updatedAt", ws.getUpdatedAt() == null ? null : ws.getUpdatedAt().toString());
+        return out;
+    }
+}

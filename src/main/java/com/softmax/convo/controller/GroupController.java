@@ -91,9 +91,12 @@ public class GroupController {
             String description = getString(body, "description");
             String avatarUrl = getString(body, "avatarUrl");
             String avatarPhotosJson = getString(body, "avatarPhotosJson");
+            Boolean allowCodeJoin = getBoolean(body, "allowCodeJoin");
+            Boolean requireAdminApproval = getBoolean(body, "requireAdminApproval");
             return ResponseEntity.ok(
                     groupService.updateGroup(
-                            groupId, requesterId, name, description, avatarUrl, avatarPhotosJson
+                            groupId, requesterId, name, description, avatarUrl, avatarPhotosJson,
+                            allowCodeJoin, requireAdminApproval
                     )
             );
         } catch (SecurityException e) {
@@ -137,6 +140,50 @@ public class GroupController {
             String inviteLink = getString(body, "inviteLink");
             Long userId = getLong(body, "userId");
             return ResponseEntity.ok(groupService.joinByInviteLink(inviteLink, userId));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    @GetMapping("/join-requests")
+    public ResponseEntity<?> getJoinRequests(
+            @RequestParam Long groupId,
+            @RequestParam Long requesterId
+    ) {
+        try {
+            return ResponseEntity.ok(groupService.getPendingJoinRequests(groupId, requesterId));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    @PostMapping("/join-requests/approve")
+    public ResponseEntity<?> approveJoinRequest(@RequestBody Map<String, Object> body) {
+        try {
+            Long groupId = getLong(body, "groupId");
+            Long requesterId = getLong(body, "requesterId");
+            Long targetUserId = getLong(body, "targetUserId");
+            return ResponseEntity.ok(groupService.approveJoinRequest(groupId, requesterId, targetUserId));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    @PostMapping("/join-requests/reject")
+    public ResponseEntity<?> rejectJoinRequest(@RequestBody Map<String, Object> body) {
+        try {
+            Long groupId = getLong(body, "groupId");
+            Long requesterId = getLong(body, "requesterId");
+            Long targetUserId = getLong(body, "targetUserId");
+            return ResponseEntity.ok(groupService.rejectJoinRequest(groupId, requesterId, targetUserId));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", e.getMessage()));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }
@@ -196,6 +243,13 @@ public class GroupController {
     private String getString(Map<String, Object> map, String key) {
         Object v = map.get(key);
         return v == null ? null : v.toString();
+    }
+
+    private Boolean getBoolean(Map<String, Object> map, String key) {
+        Object v = map.get(key);
+        if (v == null) return null;
+        if (v instanceof Boolean b) return b;
+        return Boolean.parseBoolean(v.toString());
     }
 
     private List<Long> getLongList(Map<String, Object> map, String key) {

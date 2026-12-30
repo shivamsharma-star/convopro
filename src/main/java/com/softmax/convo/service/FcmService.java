@@ -1,7 +1,6 @@
 package com.softmax.convo.service;
 
 import com.google.firebase.messaging.AndroidConfig;
-import com.google.firebase.messaging.AndroidNotification;
 import com.google.firebase.messaging.FirebaseMessaging;
 import com.google.firebase.messaging.Message;
 import com.google.firebase.messaging.Notification;
@@ -79,12 +78,14 @@ public class FcmService {
                     );
                 } else if (action == WsActionType.CALL_MISSED && !receiverOnline) {
                     sendSyncPush(
-                            device.getFcmToken(),
+                            device,
                             action.name(),
                             eventId,
                             messageId,
                             senderId,
                             senderName,
+                            null,
+                            null,
                             "Missed " + (getString(payload, "callType") != null
                                     ? getString(payload, "callType") : "voice") + " call",
                             true
@@ -100,118 +101,170 @@ public class FcmService {
         // IMPORTANT: FCM only notifies / wakes the device to connect WS and pull
         // pending events from temp_messages. Backend NEVER deletes messages on FCM ACK!
         if (!receiverOnline) {
+            String groupId = getString(payload, "groupId");
+            String groupName = getString(payload, "groupName");
             for (UserDevice device : devices) {
                 switch (action) {
                     case NEW_MESSAGE -> sendSyncPush(
-                            device.getFcmToken(),
+                            device,
                             action.name(),
                             eventId,
                             messageId,
                             senderId,
                             senderName,
+                            null,
+                            null,
                             preview != null && !preview.isBlank() ? preview : "New message",
                             true
                     );
                     case EDIT_MESSAGE -> sendSyncPush(
-                            device.getFcmToken(),
+                            device,
                             action.name(),
                             eventId,
                             messageId,
                             senderId,
                             senderName,
+                            null,
+                            null,
                             null,
                             false
                     );
                     case DELETE_MESSAGE -> sendSyncPush(
-                            device.getFcmToken(),
-                            action.name(),
-                            eventId,
-                            messageId,
-                            senderId,
-                            senderName,
-                            senderName + " deleted a message",
-                            true
-                    );
-                    case DELETE_CHAT -> sendSyncPush(
-                            device.getFcmToken(),
-                            action.name(),
-                            eventId,
-                            messageId,
-                            senderId,
-                            senderName,
-                            senderName + " deleted the chat",
-                            true
-                    );
-                    case ADVANCE_PRIVACY, DISAPPEARING_TIMER, BLOCK_USER, UNBLOCK_USER -> sendSyncPush(
-                            device.getFcmToken(),
+                            device,
                             action.name(),
                             eventId,
                             messageId,
                             senderId,
                             senderName,
                             null,
-                            false
+                            null,
+                            senderName + " deleted a message",
+                            true
                     );
-                    case SCREENSHOT_TAKEN -> sendSyncPush(
-                            device.getFcmToken(),
+                    case DELETE_CHAT -> sendSyncPush(
+                            device,
                             action.name(),
                             eventId,
                             messageId,
                             senderId,
                             senderName,
+                            null,
+                            null,
+                            senderName + " deleted the chat",
+                            true
+                    );
+                    case ADVANCE_PRIVACY, DISAPPEARING_TIMER, BLOCK_USER, UNBLOCK_USER -> sendSyncPush(
+                            device,
+                            action.name(),
+                            eventId,
+                            messageId,
+                            senderId,
+                            senderName,
+                            null,
+                            null,
+                            null,
+                            false
+                    );
+                    case SCREENSHOT_TAKEN -> sendSyncPush(
+                            device,
+                            action.name(),
+                            eventId,
+                            messageId,
+                            senderId,
+                            senderName,
+                            null,
+                            null,
                             senderName + " took a screenshot",
                             true
                     );
                     case GROUP_SCREENSHOT_TAKEN -> {
-                        String groupName = getString(payload, "groupName");
                         String title = (groupName != null && !groupName.isBlank())
                                 ? groupName
                                 : "Group";
                         sendSyncPush(
-                                device.getFcmToken(),
+                                device,
                                 action.name(),
                                 eventId,
                                 messageId,
                                 senderId,
+                                title,
+                                groupId,
                                 title,
                                 senderName + " took a screenshot",
                                 true
                         );
                     }
                     case GROUP_MESSAGE -> {
-                        String groupName = getString(payload, "groupName");
                         String title = (groupName != null && !groupName.isBlank())
                                 ? groupName
                                 : "Group";
                         String body = senderName + ": " + (preview != null && !preview.isBlank() ? preview : "New message");
                         sendSyncPush(
-                                device.getFcmToken(),
+                                device,
                                 action.name(),
                                 eventId,
                                 messageId,
                                 senderId,
                                 title,
+                                groupId,
+                                title,
                                 body,
                                 true
                         );
                     }
-                    case GROUP_EDIT_MESSAGE, GROUP_DELETE_MESSAGE, GROUP_REACTION, GROUP_EVENT -> sendSyncPush(
-                            device.getFcmToken(),
+                    case WORKSPACE_MESSAGE -> {
+                        String wsName = getString(payload, "workspaceName");
+                        String title = (wsName != null && !wsName.isBlank()) ? wsName : senderName;
+                        boolean fromAdmin = Boolean.TRUE.equals(payload.get("fromAdmin"));
+                        String body = fromAdmin
+                                ? (preview != null && !preview.isBlank() ? preview : "New message")
+                                : senderName + ": " + (preview != null && !preview.isBlank() ? preview : "New message");
+                        sendSyncPush(
+                                device,
+                                action.name(),
+                                eventId,
+                                messageId,
+                                senderId,
+                                title,
+                                null,
+                                wsName,
+                                body,
+                                true
+                        );
+                    }
+                    case WORKSPACE_EVENT -> sendSyncPush(
+                            device,
                             action.name(),
                             eventId,
                             messageId,
                             senderId,
                             senderName,
                             null,
+                            getString(payload, "workspaceName"),
+                            null,
                             false
                     );
-                    case REACTION -> sendSyncPush(
-                            device.getFcmToken(),
+                    case GROUP_EDIT_MESSAGE, GROUP_DELETE_MESSAGE, GROUP_REACTION, GROUP_EVENT -> sendSyncPush(
+                            device,
                             action.name(),
                             eventId,
                             messageId,
                             senderId,
                             senderName,
+                            groupId,
+                            groupName,
+                            null,
+                            false
+                    );
+                    case REACTION -> sendSyncPush(
+                            device,
+                            action.name(),
+                            eventId,
+                            messageId,
+                            senderId,
+                            senderName,
+                            null,
+                            null,
                             senderName + " reacted to a message",
                             true
                     );
@@ -226,16 +279,23 @@ public class FcmService {
     // ================= HELPERS =================
 
     private void sendSyncPush(
-            String token,
+            UserDevice device,
             String action,
             String eventId,
             String messageId,
             String senderId,
             String senderName,
+            String groupId,
+            String groupName,
             String body,
             boolean showNotification
     ) {
         try {
+            String token = device.getFcmToken();
+            boolean isAndroid = device.getPlatform() == null
+                    || device.getPlatform().isBlank()
+                    || "android".equalsIgnoreCase(device.getPlatform());
+
             Message.Builder builder = Message.builder()
                     .setToken(token)
                     .putData("type", "SYNC_PENDING")
@@ -244,26 +304,26 @@ public class FcmService {
                     .putData("messageId", messageId == null ? "" : messageId)
                     .putData("senderId", senderId == null ? "" : senderId)
                     .putData("senderName", senderName == null ? "Someone" : senderName)
+                    .putData("groupId", groupId == null ? "" : groupId)
+                    .putData("groupName", groupName == null ? "" : groupName)
+                    .putData("title", senderName != null ? senderName : "Convo")
+                    .putData("body", body == null ? "" : body)
+                    .putData("showNotification", showNotification ? "true" : "false")
                     .setAndroidConfig(
                             AndroidConfig.builder()
                                     .setPriority(AndroidConfig.Priority.HIGH)
                                     .build()
                     );
 
-            if (showNotification && body != null && !body.isBlank()) {
+            // On Android, send HIGH-PRIORITY DATA-ONLY pushes so Flutter's background
+            // handler ALWAYS executes (even when killed/backgrounded), persists the
+            // message locally, sends ACK_DELIVERED (double tick like WhatsApp!), and
+            // displays the clean local notification with zero duplicates.
+            if (!isAndroid && showNotification && body != null && !body.isBlank()) {
                 builder.setNotification(
                         Notification.builder()
                                 .setTitle(senderName != null ? senderName : "Convo")
                                 .setBody(body)
-                                .build()
-                ).setAndroidConfig(
-                        AndroidConfig.builder()
-                                .setPriority(AndroidConfig.Priority.HIGH)
-                                .setNotification(
-                                        AndroidNotification.builder()
-                                                .setChannelId("convo_messages")
-                                                .build()
-                                )
                                 .build()
                 );
             }
