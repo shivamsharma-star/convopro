@@ -29,6 +29,7 @@ public class WorkspaceController {
             String location = getString(body, "location");
             Double latitude = getDouble(body, "latitude");
             Double longitude = getDouble(body, "longitude");
+            Boolean showOnMap = getBoolean(body, "showOnMap");
             String about = getString(body, "about");
             String extraInfo = getString(body, "extraInfo");
             String avatarUrl = getString(body, "avatarUrl");
@@ -36,7 +37,7 @@ public class WorkspaceController {
             List<Long> adminIds = getLongList(body, "adminIds");
             return ResponseEntity.status(HttpStatus.CREATED).body(
                     workspaceService.createWorkspace(
-                            creatorId, code, name, category, location, latitude, longitude, about,
+                            creatorId, code, name, category, location, latitude, longitude, showOnMap, about,
                             extraInfo, avatarUrl, avatarPhotosJson, adminIds
                     )
             );
@@ -74,9 +75,10 @@ public class WorkspaceController {
             @RequestParam(required = false, defaultValue = "") String keyword,
             @RequestParam(required = false) Double lat,
             @RequestParam(required = false) Double lng,
-            @RequestParam(required = false) Double maxKm
+            @RequestParam(required = false) Double maxKm,
+            @RequestParam(required = false, defaultValue = "false") boolean mapOnly
     ) {
-        return workspaceService.searchWorkspaces(keyword, lat, lng, maxKm);
+        return workspaceService.searchWorkspaces(keyword, lat, lng, maxKm, mapOnly);
     }
 
     @PostMapping("/update")
@@ -93,6 +95,7 @@ public class WorkspaceController {
                             getString(body, "location"),
                             getDouble(body, "latitude"),
                             getDouble(body, "longitude"),
+                            getBoolean(body, "showOnMap"),
                             getString(body, "about"),
                             getString(body, "extraInfo"),
                             getString(body, "avatarUrl"),
@@ -156,6 +159,13 @@ public class WorkspaceController {
         } catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    private Boolean getBoolean(Map<String, Object> map, String key) {
+        Object v = map.get(key);
+        if (v == null) return null;
+        if (v instanceof Boolean b) return b;
+        return Boolean.parseBoolean(v.toString());
     }
 
     private Double getDouble(Map<String, Object> map, String key) {

@@ -23,4 +23,6 @@ public interface WorkspaceRepository extends JpaRepository<Workspace, Long> {
     );
 
     List<Workspace> findByLatitudeIsNotNullAndLongitudeIsNotNullOrderByUpdatedAtDesc();
+
+    List<Workspace> findByShowOnMapTrueAndLatitudeIsNotNullAndLongitudeIsNotNullOrderByUpdatedAtDesc();
 }

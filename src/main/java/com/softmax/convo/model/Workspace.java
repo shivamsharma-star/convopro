@@ -53,6 +53,10 @@ public class Workspace {
     @Column
     private Double longitude;
 
+    /** When true, this workspace is publicly visible on the Convo Map discovery screen. */
+    @Column
+    private Boolean showOnMap = false;
+
     /** About / description. */
     @Column(length = 600)
     private String about;

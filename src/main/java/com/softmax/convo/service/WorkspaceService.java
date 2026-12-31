@@ -61,6 +61,7 @@ public class WorkspaceService {
             String location,
             Double latitude,
             Double longitude,
+            Boolean showOnMap,
             String about,
             String extraInfo,
             String avatarUrl,
@@ -106,6 +107,7 @@ public class WorkspaceService {
         ws.setLocation(location == null ? "" : location.trim());
         ws.setLatitude(isValidLat(latitude) ? latitude : null);
         ws.setLongitude(isValidLng(longitude) ? longitude : null);
+        ws.setShowOnMap(Boolean.TRUE.equals(showOnMap) && isValidLat(latitude) && isValidLng(longitude));
         ws.setAbout(about == null ? "" : about.trim());
         ws.setExtraInfo(extraInfo == null ? "" : extraInfo.trim());
         ws.setAvatarUrl(photos.isEmpty() ? "" : photos.get(0));
@@ -152,22 +154,33 @@ public class WorkspaceService {
             Double userLng,
             Double maxDistanceKm
     ) {
+        return searchWorkspaces(keyword, userLat, userLng, maxDistanceKm, false);
+    }
+
+    public List<Map<String, Object>> searchWorkspaces(
+            String keyword,
+            Double userLat,
+            Double userLng,
+            Double maxDistanceKm,
+            boolean mapOnly
+    ) {
         String k = keyword == null ? "" : keyword.trim().replaceFirst("^@+", "");
         List<Workspace> raw;
         if (k.isEmpty()) {
-            // Return mapped workspaces (or recent workspaces if none mapped yet) for Map discovery.
-            raw = workspaceRepo.findByLatitudeIsNotNullAndLongitudeIsNotNullOrderByUpdatedAtDesc();
-            if (raw.isEmpty()) {
-                raw = workspaceRepo.findAll().stream()
-                        .sorted(Comparator.comparing(Workspace::getUpdatedAt, Comparator.nullsLast(Comparator.reverseOrder())))
-                        .limit(50)
-                        .toList();
-            }
+            // Public map shows ONLY workspaces that explicitly enabled showOnMap=true + coordinates.
+            raw = workspaceRepo.findByShowOnMapTrueAndLatitudeIsNotNullAndLongitudeIsNotNullOrderByUpdatedAtDesc();
         } else {
             raw = workspaceRepo
                     .findByWorkspaceCodeContainingIgnoreCaseOrNameContainingIgnoreCaseOrCategoryContainingIgnoreCaseOrLocationContainingIgnoreCase(
                             k, k, k, k
                     );
+            if (mapOnly) {
+                raw = raw.stream()
+                        .filter(w -> Boolean.TRUE.equals(w.getShowOnMap())
+                                && isValidLat(w.getLatitude())
+                                && isValidLng(w.getLongitude()))
+                        .toList();
+            }
         }
         boolean hasOrigin = isValidLat(userLat) && isValidLng(userLng);
         List<Map<String, Object>> out = new ArrayList<>();
@@ -218,6 +231,7 @@ public class WorkspaceService {
             String location,
             Double latitude,
             Double longitude,
+            Boolean showOnMap,
             String about,
             String extraInfo,
             String avatarUrl,
@@ -232,6 +246,9 @@ public class WorkspaceService {
                 ws.setLatitude(latitude);
                 ws.setLongitude(longitude);
             }
+        }
+        if (showOnMap != null) {
+            ws.setShowOnMap(Boolean.TRUE.equals(showOnMap) && isValidLat(ws.getLatitude()) && isValidLng(ws.getLongitude()));
         }
         if (about != null) ws.setAbout(about.trim());
         if (extraInfo != null) ws.setExtraInfo(extraInfo.trim());
@@ -414,6 +431,7 @@ public class WorkspaceService {
         out.put("location", ws.getLocation() == null ? "" : ws.getLocation());
         if (ws.getLatitude() != null) out.put("latitude", ws.getLatitude());
         if (ws.getLongitude() != null) out.put("longitude", ws.getLongitude());
+        out.put("showOnMap", Boolean.TRUE.equals(ws.getShowOnMap()));
         out.put("about", ws.getAbout() == null ? "" : ws.getAbout());
         out.put("extraInfo", ws.getExtraInfo() == null ? "" : ws.getExtraInfo());
         out.put("avatarUrl", photos.isEmpty() ? "" : photos.get(0));
