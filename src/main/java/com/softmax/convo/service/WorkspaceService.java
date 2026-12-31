@@ -61,6 +61,7 @@ public class WorkspaceService {
             String location,
             Double latitude,
             Double longitude,
+            Boolean isPublic,
             Boolean showOnMap,
             String about,
             String extraInfo,
@@ -107,7 +108,9 @@ public class WorkspaceService {
         ws.setLocation(location == null ? "" : location.trim());
         ws.setLatitude(isValidLat(latitude) ? latitude : null);
         ws.setLongitude(isValidLng(longitude) ? longitude : null);
-        ws.setShowOnMap(Boolean.TRUE.equals(showOnMap) && isValidLat(latitude) && isValidLng(longitude));
+        boolean pub = isPublic == null || Boolean.TRUE.equals(isPublic);
+        ws.setIsPublic(pub);
+        ws.setShowOnMap(pub && Boolean.TRUE.equals(showOnMap) && isValidLat(latitude) && isValidLng(longitude));
         ws.setAbout(about == null ? "" : about.trim());
         ws.setExtraInfo(extraInfo == null ? "" : extraInfo.trim());
         ws.setAvatarUrl(photos.isEmpty() ? "" : photos.get(0));
@@ -167,13 +170,17 @@ public class WorkspaceService {
         String k = keyword == null ? "" : keyword.trim().replaceFirst("^@+", "");
         List<Workspace> raw;
         if (k.isEmpty()) {
-            // Public map shows ONLY workspaces that explicitly enabled showOnMap=true + coordinates.
-            raw = workspaceRepo.findByShowOnMapTrueAndLatitudeIsNotNullAndLongitudeIsNotNullOrderByUpdatedAtDesc();
+            // Public map shows ONLY workspaces that are BOTH public AND opted into showOnMap=true with valid coordinates.
+            raw = workspaceRepo.findByIsPublicTrueAndShowOnMapTrueAndLatitudeIsNotNullAndLongitudeIsNotNullOrderByUpdatedAtDesc();
         } else {
             raw = workspaceRepo
                     .findByWorkspaceCodeContainingIgnoreCaseOrNameContainingIgnoreCaseOrCategoryContainingIgnoreCaseOrLocationContainingIgnoreCase(
                             k, k, k, k
-                    );
+                    )
+                    .stream()
+                    // Private workspaces (isPublic == false) never appear in public search or map!
+                    .filter(w -> !Boolean.FALSE.equals(w.getIsPublic()))
+                    .toList();
             if (mapOnly) {
                 raw = raw.stream()
                         .filter(w -> Boolean.TRUE.equals(w.getShowOnMap())
@@ -231,6 +238,7 @@ public class WorkspaceService {
             String location,
             Double latitude,
             Double longitude,
+            Boolean isPublic,
             Boolean showOnMap,
             String about,
             String extraInfo,
@@ -247,8 +255,15 @@ public class WorkspaceService {
                 ws.setLongitude(longitude);
             }
         }
+        if (isPublic != null) {
+            ws.setIsPublic(Boolean.TRUE.equals(isPublic));
+            if (!Boolean.TRUE.equals(isPublic)) {
+                ws.setShowOnMap(false);
+            }
+        }
         if (showOnMap != null) {
-            ws.setShowOnMap(Boolean.TRUE.equals(showOnMap) && isValidLat(ws.getLatitude()) && isValidLng(ws.getLongitude()));
+            boolean pub = !Boolean.FALSE.equals(ws.getIsPublic());
+            ws.setShowOnMap(pub && Boolean.TRUE.equals(showOnMap) && isValidLat(ws.getLatitude()) && isValidLng(ws.getLongitude()));
         }
         if (about != null) ws.setAbout(about.trim());
         if (extraInfo != null) ws.setExtraInfo(extraInfo.trim());
@@ -431,7 +446,8 @@ public class WorkspaceService {
         out.put("location", ws.getLocation() == null ? "" : ws.getLocation());
         if (ws.getLatitude() != null) out.put("latitude", ws.getLatitude());
         if (ws.getLongitude() != null) out.put("longitude", ws.getLongitude());
-        out.put("showOnMap", Boolean.TRUE.equals(ws.getShowOnMap()));
+        out.put("isPublic", !Boolean.FALSE.equals(ws.getIsPublic()));
+        out.put("showOnMap", !Boolean.FALSE.equals(ws.getIsPublic()) && Boolean.TRUE.equals(ws.getShowOnMap()));
         out.put("about", ws.getAbout() == null ? "" : ws.getAbout());
         out.put("extraInfo", ws.getExtraInfo() == null ? "" : ws.getExtraInfo());
         out.put("avatarUrl", photos.isEmpty() ? "" : photos.get(0));

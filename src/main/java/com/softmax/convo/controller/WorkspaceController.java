@@ -29,6 +29,7 @@ public class WorkspaceController {
             String location = getString(body, "location");
             Double latitude = getDouble(body, "latitude");
             Double longitude = getDouble(body, "longitude");
+            Boolean isPublic = getBoolean(body, "isPublic");
             Boolean showOnMap = getBoolean(body, "showOnMap");
             String about = getString(body, "about");
             String extraInfo = getString(body, "extraInfo");
@@ -37,7 +38,7 @@ public class WorkspaceController {
             List<Long> adminIds = getLongList(body, "adminIds");
             return ResponseEntity.status(HttpStatus.CREATED).body(
                     workspaceService.createWorkspace(
-                            creatorId, code, name, category, location, latitude, longitude, showOnMap, about,
+                            creatorId, code, name, category, location, latitude, longitude, isPublic, showOnMap, about,
                             extraInfo, avatarUrl, avatarPhotosJson, adminIds
                     )
             );
@@ -95,6 +96,7 @@ public class WorkspaceController {
                             getString(body, "location"),
                             getDouble(body, "latitude"),
                             getDouble(body, "longitude"),
+                            getBoolean(body, "isPublic"),
                             getBoolean(body, "showOnMap"),
                             getString(body, "about"),
                             getString(body, "extraInfo"),

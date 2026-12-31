@@ -53,7 +53,11 @@ public class Workspace {
     @Column
     private Double longitude;
 
-    /** When true, this workspace is publicly visible on the Convo Map discovery screen. */
+    /** When true, this workspace appears in public search results. When false, hidden from both search and public map. */
+    @Column
+    private Boolean isPublic = true;
+
+    /** When true (and isPublic is true), this workspace is publicly visible on the Convo Map discovery screen. */
     @Column
     private Boolean showOnMap = false;
 
