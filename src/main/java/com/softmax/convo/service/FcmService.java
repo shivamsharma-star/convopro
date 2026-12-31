@@ -73,6 +73,11 @@ public class FcmService {
                             senderName,
                             senderId,
                             senderUsername,
+                            getString(payload, "senderPhotoUrl"),
+                            getString(payload, "workspaceId"),
+                            getString(payload, "workspaceName"),
+                            getString(payload, "workspacePhotoUrl"),
+                            Boolean.TRUE.equals(payload.get("fromWorkspaceAdmin")),
                             callType != null ? callType : "audio",
                             callId
                     );
@@ -404,13 +409,24 @@ public class FcmService {
             String callerName,
             String senderId,
             String senderUsername,
+            String senderPhotoUrl,
+            String workspaceId,
+            String workspaceName,
+            String workspacePhotoUrl,
+            boolean fromWorkspaceAdmin,
             String callType,
             String callId
     ) {
         try {
+            String displayCaller = callerName == null ? "Someone" : callerName;
+            if (workspaceName != null && !workspaceName.isBlank()) {
+                displayCaller = fromWorkspaceAdmin
+                        ? workspaceName
+                        : displayCaller + " • " + workspaceName;
+            }
             // Data-only high-priority push wakes Flutter background handler
-            // which renders full-screen call notification + rings immediately
-            // without duplicate OS notifications.
+            // which renders full-screen insistent call notification + rings immediately
+            // over lock screen and all other apps.
             Message message = Message.builder()
                     .setToken(token)
                     .putData("type", "INCOMING_CALL")
@@ -418,7 +434,13 @@ public class FcmService {
                     .putData("callId", callId == null ? "" : callId)
                     .putData("senderId", senderId == null ? "" : senderId)
                     .putData("senderUsername", senderUsername == null ? "" : senderUsername)
-                    .putData("callerName", callerName == null ? "Someone" : callerName)
+                    .putData("senderPhotoUrl", senderPhotoUrl == null ? "" : senderPhotoUrl)
+                    .putData("workspaceId", workspaceId == null ? "" : workspaceId)
+                    .putData("workspaceName", workspaceName == null ? "" : workspaceName)
+                    .putData("workspacePhotoUrl", workspacePhotoUrl == null ? "" : workspacePhotoUrl)
+                    .putData("fromWorkspaceAdmin", fromWorkspaceAdmin ? "true" : "false")
+                    .putData("callerName", displayCaller)
+                    .putData("rawCallerName", callerName == null ? "Someone" : callerName)
                     .putData("callType", callType == null ? "audio" : callType)
                     .setAndroidConfig(
                             AndroidConfig.builder()
