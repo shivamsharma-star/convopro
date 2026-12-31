@@ -1,5 +1,3 @@
-import { API_BASE_URL } from "@/lib/config";
-
 export default function DocsPage() {
   return (
     <div className="mx-auto max-w-4xl px-5 py-12 space-y-12">
@@ -24,7 +22,7 @@ export default function DocsPage() {
           .
         </p>
         <p className="mt-2 text-xs text-zinc-400">
-          Base URL: <code className="text-teal-300">{API_BASE_URL}</code>
+          Configured via your SDK client or <code className="text-teal-300">CONVO_API_URL</code> environment variable.
         </p>
       </div>
 
@@ -137,7 +135,7 @@ console.log(call.callId, call.signalingWs);`}
       <section className="space-y-3">
         <h2 className="text-2xl font-black text-white">6. Raw REST cURL Example</h2>
         <pre className="overflow-x-auto rounded-2xl border border-white/10 bg-[#070607] p-5 text-xs text-teal-200">
-{`curl -X POST ${API_BASE_URL}/api/v1/messages/send \\
+{`curl -X POST "$CONVO_API_URL/api/v1/messages/send" \\
   -H "Authorization: Bearer ck_live_YOUR_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"fromConvoId":"alice","toConvoId":"bob","text":"Hello via Convo API!"}'`}
