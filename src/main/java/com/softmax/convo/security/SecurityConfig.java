@@ -64,7 +64,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/auth/firebase-login", "/auth/logout").permitAll()
                         .requestMatchers(HttpMethod.POST, "/devices/register", "/devices/deactivate").permitAll()
                         .requestMatchers(HttpMethod.POST, "/users").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/messages/ack-delivered").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/messages/ack-delivered", "/messages/ack-seen-notification", "/messages/send").permitAll()
                         .requestMatchers(HttpMethod.GET, "/users/check-username", "/users/check-email", "/users/search", "/users/batch", "/users/{id:\\d+}").permitAll()
 
                         // Group management endpoints

@@ -31,4 +31,20 @@ public class MessageAckController {
         boolean ok = wsHandler.processExternalAckDelivered(body);
         return ResponseEntity.ok(Map.of("ok", ok));
     }
+
+    @PostMapping("/ack-seen-notification")
+    public ResponseEntity<Map<String, Object>> ackSeenNotification(
+            @RequestBody Map<String, Object> body
+    ) {
+        boolean ok = wsHandler.processExternalAckSeenNotification(body);
+        return ResponseEntity.ok(Map.of("ok", ok));
+    }
+
+    @PostMapping("/send")
+    public ResponseEntity<Map<String, Object>> sendFromNotification(
+            @RequestBody Map<String, Object> body
+    ) {
+        boolean ok = wsHandler.processExternalMessage(body);
+        return ResponseEntity.ok(Map.of("ok", ok));
+    }
 }
