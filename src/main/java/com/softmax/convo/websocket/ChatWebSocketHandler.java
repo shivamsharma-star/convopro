@@ -148,6 +148,33 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         Map<String, Object> rawPayload = (Map<String, Object>) ws.getPayload();
         Map<String, Object> payload = new HashMap<>(rawPayload);
 
+        // Inject verified website guest / Convo-ID ticket identity so external platforms
+        // use the exact same WS protocol without spoofing senderId or polluting DB!
+        if (Boolean.TRUE.equals(session.getAttributes().get("isGuest"))) {
+            payload.put("senderId", sessionUserId);
+            payload.put("isGuest", true);
+            String displayName = (String) session.getAttributes().get("displayName");
+            if (displayName != null) {
+                payload.put("guestName", displayName);
+                payload.putIfAbsent("senderName", displayName);
+            }
+            Object gs = session.getAttributes().get("guestSessionId");
+            if (gs != null) payload.put("guestSessionId", gs.toString());
+            Object boundWs = session.getAttributes().get("boundWorkspaceId");
+            if (boundWs != null) payload.putIfAbsent("workspaceId", boundWs);
+            if (action == WsActionType.WORKSPACE_MESSAGE) {
+                payload.put("customerId", sessionUserId);
+            }
+        } else if (session.getAttributes().get("verifiedUserId") != null) {
+            payload.put("senderId", sessionUserId);
+            Object convoUsername = session.getAttributes().get("convoUsername");
+            if (convoUsername != null) payload.putIfAbsent("senderUsername", convoUsername.toString());
+            Object displayName = session.getAttributes().get("displayName");
+            if (displayName != null) payload.putIfAbsent("senderName", displayName.toString());
+            Object boundWs = session.getAttributes().get("boundWorkspaceId");
+            if (boundWs != null) payload.putIfAbsent("workspaceId", boundWs);
+        }
+
         // -------- Presence Snapshot Query --------
         if (action == WsActionType.PRESENCE_QUERY) {
             List<Long> requested = getLongList(payload, "userIds");
@@ -643,9 +670,9 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         if (action == WsActionType.WORKSPACE_MESSAGE) {
             Long workspaceId = getLong(payload, "workspaceId");
             Long customerId = getLong(payload, "customerId");
-            if (workspaceId == null || customerId == null || customerId <= 0) return false;
+            if (workspaceId == null || customerId == null || customerId == 0L) return false;
             List<Long> adminIds = workspaceService.getAdminIds(workspaceId);
-            boolean senderIsAdmin = adminIds.contains(senderId);
+            boolean senderIsAdmin = senderId > 0 && adminIds.contains(senderId);
             payload.put("senderId", senderId);
             payload.put("workspaceId", workspaceId);
             payload.put("customerId", customerId);
@@ -671,6 +698,30 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         }
 
         return false;
+    }
+
+    /**
+     * Routes WebRTC audio/video call signaling (CALL_OFFER, CALL_ANSWER, ICE_CANDIDATE, CALL_END, CALL_REJECTED)
+     * from Website/API straight through the EXACT same WebSocket + FCM pipeline as Flutter-to-Flutter calls!
+     */
+    public boolean processExternalCallSignal(WsActionType action, Map<String, Object> payload) {
+        if (action == null || payload == null || !isCallAction(action)) return false;
+        Long receiverId = getLong(payload, "receiverId");
+        if (receiverId == null || receiverId == 0L) return false;
+        WebSocketSession receiver = ONLINE_USERS.get(receiverId);
+        boolean online = receiver != null && receiver.isOpen();
+        if (online) {
+            boolean sent = sendSafe(receiver, toJson(new WsPayload(action.name(), payload)));
+            if (!sent) {
+                evictBrokenSession(receiverId, receiver);
+                online = false;
+            }
+        }
+        // Only send mobile FCM push for real positive Convo users (never ephemeral website guests).
+        if (receiverId > 0) {
+            fcmService.sendIfRequired(action, payload, online);
+        }
+        return true;
     }
 
     /**
@@ -772,6 +823,17 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     ) {
         Long senderId = getLong(payload, "senderId");
         if (senderId == null || receiverId == null) return;
+
+        // Ephemeral website guest receivers (negative synthetic IDs) receive LIVE over WebSocket ONLY —
+        // zero rows stored in temp_messages so the database stays razor-clean!
+        if (receiverId < 0) {
+            if (receiverOnline && receiver != null) {
+                if (!sendSafe(receiver, toJson(ws))) {
+                    evictBrokenSession(receiverId, receiver);
+                }
+            }
+            return;
+        }
 
         String existingEventId = getString(payload, "eventId");
         String eventId = (existingEventId != null && !existingEventId.isBlank())
@@ -1042,6 +1104,8 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
 
     private Long extractUserIdSafe(WebSocketSession session) {
         try {
+            Object verified = session.getAttributes().get("verifiedUserId");
+            if (verified instanceof Long l) return l;
             if (session.getUri() == null) return null;
             String q = session.getUri().getQuery();
             if (q == null) return null;

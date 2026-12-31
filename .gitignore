@@ -35,6 +35,11 @@ build/
 ### Flutter app (kept out of backend git pushes) ###
 convoflutter/
 
+### Next.js build artifacts ###
+convo-web/node_modules/
+convo-web/.next/
+convo-web/out/
+
 ### Local secrets ###
 .env
 *.env.local

@@ -21,4 +21,6 @@ public interface WorkspaceRepository extends JpaRepository<Workspace, Long> {
             String category,
             String location
     );
+
+    List<Workspace> findByLatitudeIsNotNullAndLongitudeIsNotNullOrderByUpdatedAtDesc();
 }

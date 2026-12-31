@@ -28,6 +28,16 @@ public class AppClientAuthFilter extends OncePerRequestFilter {
             @NonNull HttpServletResponse response,
             @NonNull FilterChain filterChain
     ) throws ServletException, IOException {
+        String path = request.getRequestURI();
+        // Public Developer API (/api/v1/**), Developer Console (/developer/**), Admin Panel (/admin/**),
+        // and CORS preflights handle their own dedicated authentication (API key / convo_admins table).
+        if ("OPTIONS".equalsIgnoreCase(request.getMethod())
+                || (path != null && (path.startsWith("/api/v1/")
+                        || path.startsWith("/developer/")
+                        || path.startsWith("/admin/")))) {
+            filterChain.doFilter(request, response);
+            return;
+        }
         if (securityProperties.isEnabled()) {
             String origin = request.getHeader(HEADER_ORIGIN);
             String appKey = request.getHeader(HEADER_APP_KEY);

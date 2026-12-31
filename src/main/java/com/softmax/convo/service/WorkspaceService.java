@@ -59,6 +59,8 @@ public class WorkspaceService {
             String name,
             String category,
             String location,
+            Double latitude,
+            Double longitude,
             String about,
             String extraInfo,
             String avatarUrl,
@@ -102,6 +104,8 @@ public class WorkspaceService {
         ws.setName(name.trim());
         ws.setCategory(category == null ? "" : category.trim());
         ws.setLocation(location == null ? "" : location.trim());
+        ws.setLatitude(isValidLat(latitude) ? latitude : null);
+        ws.setLongitude(isValidLng(longitude) ? longitude : null);
         ws.setAbout(about == null ? "" : about.trim());
         ws.setExtraInfo(extraInfo == null ? "" : extraInfo.trim());
         ws.setAvatarUrl(photos.isEmpty() ? "" : photos.get(0));
@@ -139,15 +143,70 @@ public class WorkspaceService {
     }
 
     public List<Map<String, Object>> searchWorkspaces(String keyword) {
-        if (keyword == null || keyword.trim().isEmpty()) return List.of();
-        String k = keyword.trim().replaceFirst("^@+", "");
-        return workspaceRepo
-                .findByWorkspaceCodeContainingIgnoreCaseOrNameContainingIgnoreCaseOrCategoryContainingIgnoreCaseOrLocationContainingIgnoreCase(
-                        k, k, k, k
-                )
-                .stream()
-                .map(this::buildDto)
-                .toList();
+        return searchWorkspaces(keyword, null, null, null);
+    }
+
+    public List<Map<String, Object>> searchWorkspaces(
+            String keyword,
+            Double userLat,
+            Double userLng,
+            Double maxDistanceKm
+    ) {
+        String k = keyword == null ? "" : keyword.trim().replaceFirst("^@+", "");
+        List<Workspace> raw;
+        if (k.isEmpty()) {
+            // Return mapped workspaces (or recent workspaces if none mapped yet) for Map discovery.
+            raw = workspaceRepo.findByLatitudeIsNotNullAndLongitudeIsNotNullOrderByUpdatedAtDesc();
+            if (raw.isEmpty()) {
+                raw = workspaceRepo.findAll().stream()
+                        .sorted(Comparator.comparing(Workspace::getUpdatedAt, Comparator.nullsLast(Comparator.reverseOrder())))
+                        .limit(50)
+                        .toList();
+            }
+        } else {
+            raw = workspaceRepo
+                    .findByWorkspaceCodeContainingIgnoreCaseOrNameContainingIgnoreCaseOrCategoryContainingIgnoreCaseOrLocationContainingIgnoreCase(
+                            k, k, k, k
+                    );
+        }
+        boolean hasOrigin = isValidLat(userLat) && isValidLng(userLng);
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Workspace w : raw) {
+            Map<String, Object> dto = buildDto(w);
+            if (hasOrigin && isValidLat(w.getLatitude()) && isValidLng(w.getLongitude())) {
+                double distKm = haversineKm(userLat, userLng, w.getLatitude(), w.getLongitude());
+                if (maxDistanceKm != null && maxDistanceKm > 0 && distKm > maxDistanceKm) {
+                    continue;
+                }
+                dto.put("distanceKm", Math.round(distKm * 100.0) / 100.0);
+            }
+            out.add(dto);
+        }
+        if (hasOrigin) {
+            out.sort(Comparator.comparingDouble(m -> {
+                Object d = m.get("distanceKm");
+                return d instanceof Number n ? n.doubleValue() : Double.MAX_VALUE;
+            }));
+        }
+        return out;
+    }
+
+    private boolean isValidLat(Double lat) {
+        return lat != null && Double.isFinite(lat) && lat >= -90.0 && lat <= 90.0;
+    }
+
+    private boolean isValidLng(Double lng) {
+        return lng != null && Double.isFinite(lng) && lng >= -180.0 && lng <= 180.0;
+    }
+
+    private double haversineKm(double lat1, double lng1, double lat2, double lng2) {
+        double r = 6371.0;
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLng = Math.toRadians(lng2 - lng1);
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+        return r * 2.0 * Math.atan2(Math.sqrt(a), Math.sqrt(1.0 - a));
     }
 
     @Transactional
@@ -157,6 +216,8 @@ public class WorkspaceService {
             String name,
             String category,
             String location,
+            Double latitude,
+            Double longitude,
             String about,
             String extraInfo,
             String avatarUrl,
@@ -166,6 +227,12 @@ public class WorkspaceService {
         if (name != null && !name.trim().isEmpty()) ws.setName(name.trim());
         if (category != null) ws.setCategory(category.trim());
         if (location != null) ws.setLocation(location.trim());
+        if (latitude != null && longitude != null) {
+            if (isValidLat(latitude) && isValidLng(longitude)) {
+                ws.setLatitude(latitude);
+                ws.setLongitude(longitude);
+            }
+        }
         if (about != null) ws.setAbout(about.trim());
         if (extraInfo != null) ws.setExtraInfo(extraInfo.trim());
         if (avatarPhotosJson != null || avatarUrl != null) {
@@ -345,6 +412,8 @@ public class WorkspaceService {
         out.put("name", ws.getName());
         out.put("category", ws.getCategory() == null ? "" : ws.getCategory());
         out.put("location", ws.getLocation() == null ? "" : ws.getLocation());
+        if (ws.getLatitude() != null) out.put("latitude", ws.getLatitude());
+        if (ws.getLongitude() != null) out.put("longitude", ws.getLongitude());
         out.put("about", ws.getAbout() == null ? "" : ws.getAbout());
         out.put("extraInfo", ws.getExtraInfo() == null ? "" : ws.getExtraInfo());
         out.put("avatarUrl", photos.isEmpty() ? "" : photos.get(0));

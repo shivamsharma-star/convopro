@@ -45,6 +45,14 @@ public class Workspace {
     @Column(length = 240)
     private String location;
 
+    /** Optional map pin latitude (WGS84). */
+    @Column
+    private Double latitude;
+
+    /** Optional map pin longitude (WGS84). */
+    @Column
+    private Double longitude;
+
     /** About / description. */
     @Column(length = 600)
     private String about;

@@ -75,6 +75,12 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/workspaces", "/workspaces/update", "/workspaces/add-admin", "/workspaces/remove-admin", "/workspaces/delete").permitAll()
                         .requestMatchers(HttpMethod.GET, "/workspaces/check-code", "/workspaces/user", "/workspaces/batch", "/workspaces/search", "/workspaces/{id:\\d+}").permitAll()
 
+                        // Public Developer API (/api/v1/** — auth via Bearer ck_live_... / X-API-Key)
+                        .requestMatchers(HttpMethod.OPTIONS, "/api/v1/**", "/developer/**", "/admin/**").permitAll()
+                        .requestMatchers("/api/v1/**").permitAll()
+                        .requestMatchers("/developer/**").permitAll()
+                        .requestMatchers("/admin/**").permitAll()
+
                         // Health check only (all other actuator endpoints denied)
                         .requestMatchers(HttpMethod.GET, "/actuator/health").permitAll()
 
@@ -99,12 +105,22 @@ public class SecurityConfig {
         } else {
             config.setAllowedOriginPatterns(List.of("http://localhost:*", "http://10.0.2.2:*"));
         }
-        config.setAllowedMethods(List.of("GET", "POST"));
-        config.setAllowedHeaders(List.of("Content-Type", "Accept", "Origin", "X-Convo-App-Key"));
+        config.setAllowedMethods(List.of("GET", "POST", "OPTIONS"));
+        config.setAllowedHeaders(List.of("Content-Type", "Accept", "Origin", "Authorization", "X-API-Key", "X-Convo-App-Key"));
         config.setAllowCredentials(false);
         config.setMaxAge(3600L);
 
+        CorsConfiguration publicApi = new CorsConfiguration();
+        publicApi.setAllowedOriginPatterns(List.of("*"));
+        publicApi.setAllowedMethods(List.of("GET", "POST", "OPTIONS"));
+        publicApi.setAllowedHeaders(List.of("Content-Type", "Accept", "Origin", "Authorization", "X-API-Key", "X-Admin-User-Id", "X-Admin-User-Uuid"));
+        publicApi.setAllowCredentials(false);
+        publicApi.setMaxAge(3600L);
+
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/api/v1/**", publicApi);
+        source.registerCorsConfiguration("/developer/**", publicApi);
+        source.registerCorsConfiguration("/admin/**", publicApi);
         source.registerCorsConfiguration("/**", config);
         return source;
     }
