@@ -228,11 +228,33 @@ public class FcmService {
                                 title,
                                 null,
                                 wsName,
+                                getString(payload, "workspaceId"),
+                                getString(payload, "customerId"),
+                                fromAdmin,
                                 body,
                                 true
                         );
                     }
-                    case WORKSPACE_EVENT -> sendSyncPush(
+                    case WORKSPACE_SCREENSHOT_TAKEN -> {
+                        String wsName = getString(payload, "workspaceName");
+                        String title = (wsName != null && !wsName.isBlank()) ? wsName : senderName;
+                        sendSyncPush(
+                                device,
+                                action.name(),
+                                eventId,
+                                messageId,
+                                senderId,
+                                title,
+                                null,
+                                wsName,
+                                getString(payload, "workspaceId"),
+                                getString(payload, "customerId"),
+                                Boolean.TRUE.equals(payload.get("fromAdmin")),
+                                senderName + " took a screenshot",
+                                true
+                        );
+                    }
+                    case WORKSPACE_EDIT_MESSAGE, WORKSPACE_DELETE_MESSAGE, WORKSPACE_REACTION, WORKSPACE_EVENT -> sendSyncPush(
                             device,
                             action.name(),
                             eventId,
@@ -241,6 +263,9 @@ public class FcmService {
                             senderName,
                             null,
                             getString(payload, "workspaceName"),
+                            getString(payload, "workspaceId"),
+                            getString(payload, "customerId"),
+                            Boolean.TRUE.equals(payload.get("fromAdmin")),
                             null,
                             false
                     );
@@ -268,8 +293,23 @@ public class FcmService {
                             senderName + " reacted to a message",
                             true
                     );
+                    case ACK_DELIVERED, ACK_SEEN_NOTIFICATION, ACK_SEEN -> sendSyncPush(
+                            device,
+                            action.name(),
+                            eventId,
+                            messageId,
+                            senderId,
+                            senderName,
+                            groupId,
+                            groupName,
+                            getString(payload, "workspaceId"),
+                            getString(payload, "customerId"),
+                            false,
+                            null,
+                            false
+                    );
                     default -> {
-                        // ACKs do not need FCM
+                        // Other control frames do not need FCM
                     }
                 }
             }
@@ -290,6 +330,27 @@ public class FcmService {
             String body,
             boolean showNotification
     ) {
+        sendSyncPush(
+                device, action, eventId, messageId, senderId, senderName,
+                groupId, groupName, null, null, false, body, showNotification
+        );
+    }
+
+    private void sendSyncPush(
+            UserDevice device,
+            String action,
+            String eventId,
+            String messageId,
+            String senderId,
+            String senderName,
+            String groupId,
+            String groupName,
+            String workspaceId,
+            String customerId,
+            boolean fromAdmin,
+            String body,
+            boolean showNotification
+    ) {
         try {
             String token = device.getFcmToken();
             boolean isAndroid = device.getPlatform() == null
@@ -306,12 +367,16 @@ public class FcmService {
                     .putData("senderName", senderName == null ? "Someone" : senderName)
                     .putData("groupId", groupId == null ? "" : groupId)
                     .putData("groupName", groupName == null ? "" : groupName)
+                    .putData("workspaceId", workspaceId == null ? "" : workspaceId)
+                    .putData("customerId", customerId == null ? "" : customerId)
+                    .putData("fromAdmin", fromAdmin ? "true" : "false")
                     .putData("title", senderName != null ? senderName : "Convo")
                     .putData("body", body == null ? "" : body)
                     .putData("showNotification", showNotification ? "true" : "false")
                     .setAndroidConfig(
                             AndroidConfig.builder()
                                     .setPriority(AndroidConfig.Priority.HIGH)
+                                    .setTtl(14L * 24L * 60L * 60L * 1000L) // 14 days so sleeping devices always wake
                                     .build()
                     );
 
@@ -382,6 +447,7 @@ public class FcmService {
                     .setAndroidConfig(
                             AndroidConfig.builder()
                                     .setPriority(AndroidConfig.Priority.HIGH)
+                                    .setTtl(45_000L)
                                     .build()
                     );
 

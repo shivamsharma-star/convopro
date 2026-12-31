@@ -17,7 +17,8 @@ public enum WsActionType {
     TYPING,           // typing indicator
     ACK_SENT,         // server persisted message (1 grey tick like WhatsApp)
     ACK_DELIVERED,    // receiver persisted message via WS/FCM/bg sync (2 grey ticks)
-    ACK_SEEN,         // receiver read message (2 blue ticks)
+    ACK_SEEN_NOTIFICATION, // receiver read/replied from notification (2 yellow ticks)
+    ACK_SEEN,         // receiver read message in chat (2 blue ticks)
     ACK_EVENT,        // receiver explicitly persisted a guaranteed WS envelope (deletes from temp_messages)
     SYNC_PENDING,     // client requests replay of unacked temp_messages
     PING,             // keepalive ping
@@ -35,6 +36,11 @@ public enum WsActionType {
 
     // ===================== WORKSPACES =====================
     WORKSPACE_MESSAGE,      // customer <-> workspace multi-admin inbox message
+    WORKSPACE_EDIT_MESSAGE, // edit workspace message
+    WORKSPACE_DELETE_MESSAGE, // delete workspace message for everyone
+    WORKSPACE_REACTION,     // reaction on workspace message
+    WORKSPACE_TYPING,       // ephemeral typing indicator in workspace
+    WORKSPACE_SCREENSHOT_TAKEN, // screenshot notice in workspace
     WORKSPACE_EVENT,        // workspace updated / admin added / removed / deleted
 
     // ===================== PRESENCE =====================

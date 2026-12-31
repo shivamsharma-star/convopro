@@ -249,7 +249,37 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         // Stored per-recipient using direct temp_messages rows (zero collision with groupId!).
         // - Customer -> Workspace: delivered to ALL workspace admins.
         // - Admin -> Customer inside Workspace: delivered to customer + synced to other admins.
-        if (action == WsActionType.WORKSPACE_MESSAGE || action == WsActionType.WORKSPACE_EVENT) {
+        if (action == WsActionType.WORKSPACE_TYPING) {
+            Long workspaceId = getLong(payload, "workspaceId");
+            if (workspaceId == null) return;
+            List<Long> adminIds = workspaceService.getAdminIds(workspaceId);
+            boolean senderIsAdmin = adminIds.contains(sessionUserId);
+            Long customerId = getLong(payload, "customerId");
+            if (customerId == null || customerId <= 0) {
+                customerId = senderIsAdmin ? getLong(payload, "receiverId") : sessionUserId;
+            }
+            if (customerId == null || customerId <= 0) return;
+            payload.put("senderId", sessionUserId);
+            payload.put("workspaceId", workspaceId);
+            payload.put("customerId", customerId);
+            payload.put("fromAdmin", senderIsAdmin);
+            ws.setPayload(payload);
+            String json = toJson(ws);
+            Set<Long> targets = new LinkedHashSet<>(adminIds);
+            targets.add(customerId);
+            targets.remove(sessionUserId);
+            for (Long rid : targets) {
+                WebSocketSession target = ONLINE_USERS.get(rid);
+                if (target != null && target.isOpen()) {
+                    if (!sendSafe(target, json)) {
+                        evictBrokenSession(rid, target);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (isWorkspaceGuaranteedAction(action) || action == WsActionType.WORKSPACE_EVENT) {
             Long workspaceId = getLong(payload, "workspaceId");
             if (workspaceId == null) return;
             List<Long> adminIds = workspaceService.getAdminIds(workspaceId);
@@ -275,7 +305,7 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
                 return;
             }
 
-            // WORKSPACE_MESSAGE
+            // WORKSPACE_MESSAGE / EDIT / DELETE / REACTION / SCREENSHOT_TAKEN
             Long customerId = getLong(payload, "customerId");
             if (customerId == null || customerId <= 0) {
                 customerId = senderIsAdmin ? getLong(payload, "receiverId") : sessionUserId;
@@ -283,7 +313,9 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             if (customerId == null || customerId <= 0) return;
             payload.put("customerId", customerId);
             payload.put("fromAdmin", senderIsAdmin);
-            workspaceService.touchUpdatedAt(workspaceId);
+            if (action == WsActionType.WORKSPACE_MESSAGE) {
+                workspaceService.touchUpdatedAt(workspaceId);
+            }
 
             Set<Long> targets = new LinkedHashSet<>();
             if (senderIsAdmin) {
@@ -296,7 +328,7 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
 
             String messageId = getString(payload, "messageId");
             // Immediately confirm ACK_SENT to sender (1 grey tick!)
-            if (messageId != null && !messageId.isBlank()) {
+            if (action == WsActionType.WORKSPACE_MESSAGE && messageId != null && !messageId.isBlank()) {
                 Map<String, Object> ackPayload = new LinkedHashMap<>();
                 ackPayload.put("messageId", messageId);
                 ackPayload.put("workspaceId", workspaceId);
@@ -311,7 +343,11 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
                 copy.put("receiverId", rid);
                 WebSocketSession s = ONLINE_USERS.get(rid);
                 boolean online = s != null && s.isOpen();
-                persistAndDeliver(null, new WsPayload(action.name(), copy), copy, rid, s, online, true);
+                boolean allowFcm = action == WsActionType.WORKSPACE_MESSAGE
+                        || action == WsActionType.WORKSPACE_DELETE_MESSAGE
+                        || action == WsActionType.WORKSPACE_REACTION
+                        || action == WsActionType.WORKSPACE_SCREENSHOT_TAKEN;
+                persistAndDeliver(null, new WsPayload(action.name(), copy), copy, rid, s, online, allowFcm);
             }
             return;
         }
@@ -370,11 +406,14 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             return;
         }
 
-        // ================= ACK_DELIVERED / ACK_SEEN =================
-        if (action == WsActionType.ACK_DELIVERED || action == WsActionType.ACK_SEEN) {
+        // ================= ACK_DELIVERED / ACK_SEEN_NOTIFICATION / ACK_SEEN =================
+        if (action == WsActionType.ACK_DELIVERED
+                || action == WsActionType.ACK_SEEN_NOTIFICATION
+                || action == WsActionType.ACK_SEEN) {
             String messageId = getString(payload, "messageId");
             String ackedEventId = getString(payload, "eventId");
             Long groupId = getLong(payload, "groupId");
+            Long workspaceId = getLong(payload, "workspaceId");
             Long targetSenderId = receiverId;
 
             if (groupId != null && (targetSenderId == null || targetSenderId <= 0)) {
@@ -397,25 +436,45 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
                 }
             }
 
-            if (targetSenderId == null || targetSenderId <= 0 || targetSenderId.equals(sessionUserId)) {
-                return;
-            }
-
             // Stamp authoritative server UTC timestamp so both devices show consistent times.
             String serverNow = Instant.now().toString();
             payload.put("senderId", sessionUserId);
-            payload.put("receiverId", targetSenderId);
             payload.put("serverTimestamp", serverNow);
             if (!payload.containsKey("timestamp") || payload.get("timestamp") == null) {
                 payload.put("timestamp", serverNow);
             }
+
+            // For workspace ACKs, fan out to original sender + all workspace admins (except acking user)
+            if (workspaceId != null) {
+                Set<Long> ackTargets = new LinkedHashSet<>(workspaceService.getAdminIds(workspaceId));
+                if (targetSenderId != null && targetSenderId > 0) {
+                    ackTargets.add(targetSenderId);
+                }
+                ackTargets.remove(sessionUserId);
+                for (Long tid : ackTargets) {
+                    Map<String, Object> copy = new HashMap<>(payload);
+                    copy.remove("eventId");
+                    copy.put("receiverId", tid);
+                    WebSocketSession ts = ONLINE_USERS.get(tid);
+                    boolean online = ts != null && ts.isOpen();
+                    persistAndDeliver(null, new WsPayload(action.name(), copy), copy, tid, ts, online, true);
+                }
+                return;
+            }
+
+            if (targetSenderId == null || targetSenderId <= 0 || targetSenderId.equals(sessionUserId)) {
+                return;
+            }
+
+            payload.put("receiverId", targetSenderId);
 
             // Forward the ACK reliably to the original sender (persisted until sender sends ACK_EVENT).
             payload.remove("eventId"); // assign fresh eventId for the forwarded ACK envelope
             ws.setPayload(payload);
             WebSocketSession targetSenderSession = ONLINE_USERS.get(targetSenderId);
             boolean targetSenderOnline = targetSenderSession != null && targetSenderSession.isOpen();
-            persistAndDeliver(null, ws, payload, targetSenderId, targetSenderSession, targetSenderOnline, false);
+            // allowFcm=true so even a backgrounded sender receives a silent tick-update wake!
+            persistAndDeliver(null, ws, payload, targetSenderId, targetSenderSession, targetSenderOnline, true);
             return;
         }
 
@@ -425,6 +484,99 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         // (Zero server-side block list or privacy state — pure store-and-forward protocol!)
         payload.put("senderId", sessionUserId);
         persistAndDeliver(session, ws, payload, receiverId, receiver, receiverOnline, true);
+    }
+
+    /**
+     * Handles an ultra-fast HTTP delivery ACK from the Android FCM background isolate
+     * when a message push arrived while the app was backgrounded/killed (even if WS
+     * handshake timed out). Guarantees accurate double ticks like WhatsApp!
+     */
+    public boolean processExternalAckDelivered(Map<String, Object> body) {
+        if (body == null) return false;
+        Long ackUserId = getLong(body, "receiverId");
+        String messageId = getString(body, "messageId");
+        String ackedEventId = getString(body, "eventId");
+        Long groupId = getLong(body, "groupId");
+        Long workspaceId = getLong(body, "workspaceId");
+        Long customerId = getLong(body, "customerId");
+        Long originalSenderId = getLong(body, "senderId");
+
+        if (ackUserId == null || ackUserId <= 0) return false;
+        if ((messageId == null || messageId.isBlank())
+                && (ackedEventId == null || ackedEventId.isBlank())) {
+            return false;
+        }
+
+        if (groupId != null && (originalSenderId == null || originalSenderId <= 0)) {
+            originalSenderId = tempService.findGroupMessageSenderId(ackedEventId, groupId, messageId);
+        }
+
+        // Clear the acknowledging user's pending row ONLY for the specific message/event.
+        if (groupId != null) {
+            if (ackedEventId != null && !ackedEventId.isBlank()) {
+                tempService.acknowledgeGroupEvent(ackUserId, ackedEventId);
+            } else if (messageId != null && !messageId.isBlank()) {
+                tempService.acknowledgeGroupMessageDelivered(ackUserId, groupId, messageId);
+            }
+        } else {
+            if (ackedEventId != null && !ackedEventId.isBlank()) {
+                tempService.acknowledgeEvent(ackUserId, ackedEventId);
+            }
+            if (messageId != null && !messageId.isBlank()) {
+                tempService.acknowledgeNewMessageDelivered(ackUserId, messageId);
+            }
+        }
+
+        String serverNow = Instant.now().toString();
+        Map<String, Object> ackPayload = new LinkedHashMap<>();
+        ackPayload.put("senderId", ackUserId);
+        ackPayload.put("messageId", messageId);
+        ackPayload.put("serverTimestamp", serverNow);
+        ackPayload.put("timestamp", serverNow);
+        if (groupId != null) ackPayload.put("groupId", groupId);
+        if (workspaceId != null) ackPayload.put("workspaceId", workspaceId);
+        if (customerId != null) ackPayload.put("customerId", customerId);
+
+        if (workspaceId != null) {
+            Set<Long> ackTargets = new LinkedHashSet<>(workspaceService.getAdminIds(workspaceId));
+            if (originalSenderId != null && originalSenderId > 0) {
+                ackTargets.add(originalSenderId);
+            }
+            ackTargets.remove(ackUserId);
+            for (Long tid : ackTargets) {
+                Map<String, Object> copy = new HashMap<>(ackPayload);
+                copy.put("receiverId", tid);
+                WebSocketSession ts = ONLINE_USERS.get(tid);
+                boolean online = ts != null && ts.isOpen();
+                persistAndDeliver(
+                        null,
+                        new WsPayload(WsActionType.ACK_DELIVERED.name(), copy),
+                        copy,
+                        tid,
+                        ts,
+                        online,
+                        true
+                );
+            }
+            return true;
+        }
+
+        if (originalSenderId == null || originalSenderId <= 0 || originalSenderId.equals(ackUserId)) {
+            return false;
+        }
+        ackPayload.put("receiverId", originalSenderId);
+        WebSocketSession targetSenderSession = ONLINE_USERS.get(originalSenderId);
+        boolean targetSenderOnline = targetSenderSession != null && targetSenderSession.isOpen();
+        persistAndDeliver(
+                null,
+                new WsPayload(WsActionType.ACK_DELIVERED.name(), ackPayload),
+                ackPayload,
+                originalSenderId,
+                targetSenderSession,
+                targetSenderOnline,
+                true
+        );
+        return true;
     }
 
     // ================= DISCONNECT =================
@@ -532,11 +684,13 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             // DB record stays intact until mobile connects WS and sends ACK_EVENT!
             fcmService.sendIfRequired(action, fcmPayload, false);
         } else if (action == WsActionType.NEW_MESSAGE
+                || action == WsActionType.WORKSPACE_MESSAGE
                 || action == WsActionType.DELETE_MESSAGE
                 || action == WsActionType.DELETE_CHAT
                 || action == WsActionType.ADVANCE_PRIVACY
                 || action == WsActionType.DISAPPEARING_TIMER
                 || action == WsActionType.SCREENSHOT_TAKEN
+                || action == WsActionType.WORKSPACE_SCREENSHOT_TAKEN
                 || action == WsActionType.BLOCK_USER
                 || action == WsActionType.UNBLOCK_USER) {
             // Watchdog for half-open/zombie mobile sockets:
@@ -686,6 +840,14 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     }
 
     // ================= ACTION CLASSIFICATION HELPERS =================
+
+    private boolean isWorkspaceGuaranteedAction(WsActionType action) {
+        return action == WsActionType.WORKSPACE_MESSAGE
+                || action == WsActionType.WORKSPACE_EDIT_MESSAGE
+                || action == WsActionType.WORKSPACE_DELETE_MESSAGE
+                || action == WsActionType.WORKSPACE_REACTION
+                || action == WsActionType.WORKSPACE_SCREENSHOT_TAKEN;
+    }
 
     private boolean isGroupGuaranteedAction(WsActionType action) {
         return action == WsActionType.GROUP_MESSAGE
