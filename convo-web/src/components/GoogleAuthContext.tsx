@@ -5,7 +5,7 @@ import { API_BASE_URL } from "@/lib/config";
 
 export const GOOGLE_WEB_CLIENT_ID =
   process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ||
-  "253314169385-86513f44rf7eifpvv9o4l33lta0fl8ud.apps.googleusercontent.com";
+  "253314169385-a1abl6q96vbdegor4lgn0bqql58vhct2.apps.googleusercontent.com";
 
 export interface GoogleUserInfo {
   credential: string;
