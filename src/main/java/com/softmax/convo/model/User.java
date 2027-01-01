@@ -1,5 +1,6 @@
 package com.softmax.convo.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.persistence.*;
 import lombok.*;
@@ -47,6 +48,20 @@ public class User {
     /** Admin-controlled verification badge (blue tick). Never self-editable via API. */
     @JsonProperty("isVerified")
     private Boolean isVerified = false;
+
+    /** Account moderation status controlled by admins: ACTIVE | PENDING | BANNED. */
+    @Column(length = 24)
+    private String status = "ACTIVE";
+
+    /** BCrypt hash of user's secret Hidden Chats password. Never exposed via JSON. */
+    @JsonIgnore
+    @Column(length = 255)
+    private String hiddenChatPasswordHash;
+
+    @JsonProperty("hasHiddenPassword")
+    public boolean isHasHiddenPassword() {
+        return hiddenChatPasswordHash != null && !hiddenChatPasswordHash.isBlank();
+    }
 
     private boolean profileCompleted = false;
 

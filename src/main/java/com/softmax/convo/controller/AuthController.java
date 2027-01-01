@@ -63,9 +63,17 @@ public class AuthController {
                         u.setUsername(autoUsername);
                     }
 
+                    u.setStatus("ACTIVE");
                     u.setProfileCompleted(false);
                     return userService.save(u);
                 });
+
+        if ("BANNED".equalsIgnoreCase(user.getStatus())) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.FORBIDDEN,
+                    "Your account has been banned by an administrator."
+            );
+        }
 
         // 2️⃣ logout all old devices (single-device rule)
         deviceService.deactivateAllDevices(user.getId());

@@ -1,19 +1,29 @@
 package com.softmax.convo.controller;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.softmax.convo.model.AdminUser;
 import com.softmax.convo.model.DeveloperApiKey;
+import com.softmax.convo.model.TempMessageEntity;
 import com.softmax.convo.model.User;
+import com.softmax.convo.model.UserReport;
 import com.softmax.convo.repository.AdminUserRepository;
+import com.softmax.convo.repository.ChatGroupRepository;
 import com.softmax.convo.repository.DeveloperApiKeyRepository;
+import com.softmax.convo.repository.GroupTempDeliveryRepository;
+import com.softmax.convo.repository.TempMessageRepository;
+import com.softmax.convo.repository.UserReportRepository;
 import com.softmax.convo.repository.UserRepository;
 import com.softmax.convo.repository.WorkspaceRepository;
 import com.softmax.convo.service.DeveloperApiService;
+import com.softmax.convo.websocket.ChatWebSocketHandler;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.transaction.Transactional;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.lang.management.ManagementFactory;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
 
@@ -28,21 +38,39 @@ public class AdminController {
     private final AdminUserRepository adminRepo;
     private final UserRepository userRepo;
     private final WorkspaceRepository workspaceRepo;
+    private final ChatGroupRepository groupRepo;
+    private final TempMessageRepository tempMessageRepo;
+    private final GroupTempDeliveryRepository groupTempDeliveryRepo;
+    private final UserReportRepository reportRepo;
     private final DeveloperApiKeyRepository apiKeyRepo;
     private final DeveloperApiService devService;
+    private final ChatWebSocketHandler wsHandler;
+    private final ObjectMapper mapper;
 
     public AdminController(
             AdminUserRepository adminRepo,
             UserRepository userRepo,
             WorkspaceRepository workspaceRepo,
+            ChatGroupRepository groupRepo,
+            TempMessageRepository tempMessageRepo,
+            GroupTempDeliveryRepository groupTempDeliveryRepo,
+            UserReportRepository reportRepo,
             DeveloperApiKeyRepository apiKeyRepo,
-            DeveloperApiService devService
+            DeveloperApiService devService,
+            ChatWebSocketHandler wsHandler,
+            ObjectMapper mapper
     ) {
         this.adminRepo = adminRepo;
         this.userRepo = userRepo;
         this.workspaceRepo = workspaceRepo;
+        this.groupRepo = groupRepo;
+        this.tempMessageRepo = tempMessageRepo;
+        this.groupTempDeliveryRepo = groupTempDeliveryRepo;
+        this.reportRepo = reportRepo;
         this.apiKeyRepo = apiKeyRepo;
         this.devService = devService;
+        this.wsHandler = wsHandler;
+        this.mapper = mapper;
     }
 
     /**
@@ -124,13 +152,261 @@ public class AdminController {
                 "stats", Map.of(
                         "users", userRepo.count(),
                         "workspaces", workspaceRepo.count(),
+                        "groups", groupRepo.count(),
                         "admins", adminRepo.count(),
+                        "openReports", reportRepo.countByStatus("OPEN"),
+                        "onlineWs", ChatWebSocketHandler.getOnlineForegroundCount(),
+                        "tempMessages", tempMessageRepo.count(),
                         "activeApiKeys", activeKeys,
                         "totalTokensRemaining", totalTokensRemaining,
                         "totalTokensUsed", totalTokensUsed
                 ),
                 "admins", admins,
                 "apiKeys", keys
+        ));
+    }
+
+    /** Real-time WebSocket, Temp Chat table & system telemetry for live Admin graphs. */
+    @GetMapping("/live")
+    public ResponseEntity<?> live(HttpServletRequest req) {
+        AdminUser actor = authenticateAdmin(req);
+        if (actor == null) return forbidden();
+
+        List<Map<String, Object>> rawSessions = ChatWebSocketHandler.getActiveSessionsSnapshot();
+        Set<Long> sessionUserIds = new LinkedHashSet<>();
+        for (Map<String, Object> s : rawSessions) {
+            Long uid = getLong(s, "userId");
+            if (uid != null && uid > 0) sessionUserIds.add(uid);
+        }
+        Map<Long, User> userById = new HashMap<>();
+        if (!sessionUserIds.isEmpty()) {
+            for (User u : userRepo.findAllById(sessionUserIds)) {
+                userById.put(u.getId(), u);
+            }
+        }
+        List<Map<String, Object>> sessions = new ArrayList<>();
+        for (Map<String, Object> s : rawSessions) {
+            Long uid = getLong(s, "userId");
+            User u = uid != null ? userById.get(uid) : null;
+            Map<String, Object> enriched = new LinkedHashMap<>(s);
+            enriched.put("convoId", u != null ? u.getUsername() : (uid != null && uid < 0 ? "web_guest" : "user_" + uid));
+            enriched.put("fullName", u != null && u.getFullName() != null ? u.getFullName() : (u != null ? u.getUsername() : "Guest #" + uid));
+            enriched.put("status", u != null && u.getStatus() != null ? u.getStatus() : "ACTIVE");
+            enriched.put("email", u != null ? u.getEmail() : "");
+            sessions.add(enriched);
+        }
+
+        // Temp messages breakdown
+        List<TempMessageEntity> temps = tempMessageRepo.findAll();
+        Map<String, Long> tempByAction = new LinkedHashMap<>();
+        List<Map<String, Object>> tempSample = new ArrayList<>();
+        for (int i = 0; i < temps.size(); i++) {
+            TempMessageEntity t = temps.get(i);
+            String act = t.getAction() == null ? "UNKNOWN" : t.getAction();
+            tempByAction.put(act, tempByAction.getOrDefault(act, 0L) + 1L);
+            if (i < 50) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("id", t.getId());
+                row.put("eventId", t.getEventId());
+                row.put("action", act);
+                row.put("senderId", t.getSenderId());
+                row.put("receiverId", t.getReceiverId());
+                row.put("groupId", t.getGroupId());
+                row.put("retryCount", t.getRetryCount());
+                row.put("createdAt", t.getCreatedAt() == null ? null : t.getCreatedAt().toString());
+                tempSample.add(row);
+            }
+        }
+
+        long activeUsers = 0, pendingUsers = 0, bannedUsers = 0;
+        for (User u : userRepo.findAll()) {
+            String st = u.getStatus() == null ? "ACTIVE" : u.getStatus().toUpperCase();
+            if ("BANNED".equals(st)) bannedUsers++;
+            else if ("PENDING".equals(st)) pendingUsers++;
+            else activeUsers++;
+        }
+
+        Runtime rt = Runtime.getRuntime();
+        long memUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
+        long memMaxMb = rt.maxMemory() / (1024 * 1024);
+        long uptimeSec = ManagementFactory.getRuntimeMXBean().getUptime() / 1000L;
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("timestamp", Instant.now().toString());
+        out.put("onlineForeground", ChatWebSocketHandler.getOnlineForegroundCount());
+        out.put("onlineBackground", ChatWebSocketHandler.getBackgroundSessionCount());
+        out.put("totalSessions", sessions.size());
+        out.put("sessions", sessions);
+        out.put("tempMessagesCount", temps.size());
+        out.put("groupTempDeliveriesCount", groupTempDeliveryRepo.count());
+        out.put("tempByAction", tempByAction);
+        out.put("tempSample", tempSample);
+        out.put("usersActive", activeUsers);
+        out.put("usersPending", pendingUsers);
+        out.put("usersBanned", bannedUsers);
+        out.put("totalUsers", activeUsers + pendingUsers + bannedUsers);
+        out.put("totalGroups", groupRepo.count());
+        out.put("totalWorkspaces", workspaceRepo.count());
+        out.put("openReports", reportRepo.countByStatus("OPEN"));
+        out.put("memoryUsedMb", memUsedMb);
+        out.put("memoryMaxMb", memMaxMb);
+        out.put("uptimeSeconds", uptimeSec);
+        return ResponseEntity.ok(out);
+    }
+
+    /** List/search users with live WS online state and moderation status. */
+    @GetMapping("/users")
+    public ResponseEntity<?> listUsers(
+            HttpServletRequest req,
+            @RequestParam(required = false) String q
+    ) {
+        AdminUser actor = authenticateAdmin(req);
+        if (actor == null) return forbidden();
+
+        Set<Long> onlineIds = ChatWebSocketHandler.getOnlineForegroundUserIds();
+        String query = q == null ? "" : q.trim().toLowerCase();
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (User u : userRepo.findAll()) {
+            if (!query.isEmpty()) {
+                boolean match = (u.getUsername() != null && u.getUsername().toLowerCase().contains(query))
+                        || (u.getFullName() != null && u.getFullName().toLowerCase().contains(query))
+                        || (u.getEmail() != null && u.getEmail().toLowerCase().contains(query))
+                        || String.valueOf(u.getId()).equals(query);
+                if (!match) continue;
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", u.getId());
+            m.put("convoId", u.getUsername());
+            m.put("fullName", u.getFullName() == null ? u.getUsername() : u.getFullName());
+            m.put("email", u.getEmail());
+            m.put("status", u.getStatus() == null || u.getStatus().isBlank() ? "ACTIVE" : u.getStatus().toUpperCase());
+            m.put("isVerified", Boolean.TRUE.equals(u.getIsVerified()));
+            m.put("hasHiddenPassword", u.isHasHiddenPassword());
+            m.put("online", onlineIds.contains(u.getId()));
+            m.put("lastSeenAt", u.getLastSeenAt() == null ? null : u.getLastSeenAt().toString());
+            rows.add(m);
+        }
+        return ResponseEntity.ok(Map.of("users", rows));
+    }
+
+    /** Directly update a user's status (ACTIVE | PENDING | BANNED). Kicks live WS on BAN. */
+    @PostMapping("/users/status")
+    @Transactional
+    public ResponseEntity<?> updateUserStatus(HttpServletRequest req, @RequestBody Map<String, Object> body) {
+        AdminUser actor = authenticateAdmin(req);
+        if (actor == null) return forbidden();
+
+        Long userId = getLong(body, "userId");
+        String status = getString(body, "status");
+        if (userId == null || status == null || status.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "userId and status are required."));
+        }
+        String norm = status.trim().toUpperCase();
+        if (!Set.of("ACTIVE", "PENDING", "BANNED").contains(norm)) {
+            return ResponseEntity.badRequest().body(Map.of("error", "status must be ACTIVE, PENDING, or BANNED."));
+        }
+        User target = userRepo.findById(userId).orElse(null);
+        if (target == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "User not found."));
+        }
+        target.setStatus(norm);
+        userRepo.save(target);
+        if ("BANNED".equals(norm)) {
+            wsHandler.kickUser(userId, getString(body, "reason"));
+        }
+        return ResponseEntity.ok(Map.of(
+                "ok", true,
+                "userId", target.getId(),
+                "status", norm
+        ));
+    }
+
+    /** List all user reports newest-first with forwarded message evidence. */
+    @GetMapping("/reports")
+    public ResponseEntity<?> listReports(HttpServletRequest req) {
+        AdminUser actor = authenticateAdmin(req);
+        if (actor == null) return forbidden();
+
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (UserReport r : reportRepo.findAllByOrderByCreatedAtDesc()) {
+            User reported = userRepo.findById(r.getReportedUserId()).orElse(null);
+            Object parsedMsgs = List.of();
+            try {
+                if (r.getRecentMessagesJson() != null && !r.getRecentMessagesJson().isBlank()) {
+                    parsedMsgs = mapper.readValue(r.getRecentMessagesJson(), List.class);
+                }
+            } catch (Exception ignored) {
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", r.getId());
+            m.put("reporterId", r.getReporterId());
+            m.put("reporterName", r.getReporterName());
+            m.put("reportedUserId", r.getReportedUserId());
+            m.put("reportedUserName", r.getReportedUserName());
+            m.put("reportedUserStatus", reported != null && reported.getStatus() != null ? reported.getStatus() : "ACTIVE");
+            m.put("groupId", r.getGroupId());
+            m.put("workspaceId", r.getWorkspaceId());
+            m.put("reason", r.getReason());
+            m.put("note", r.getNote());
+            m.put("recentMessages", parsedMsgs);
+            m.put("status", r.getStatus());
+            m.put("adminAction", r.getAdminAction());
+            m.put("adminNote", r.getAdminNote());
+            m.put("createdAt", r.getCreatedAt() == null ? null : r.getCreatedAt().toString());
+            m.put("resolvedAt", r.getResolvedAt() == null ? null : r.getResolvedAt().toString());
+            out.add(m);
+        }
+        return ResponseEntity.ok(Map.of("reports", out));
+    }
+
+    /** Take moderation action on a report (BAN | SET_PENDING | ACTIVATE | DISMISS). */
+    @PostMapping("/reports/action")
+    @Transactional
+    public ResponseEntity<?> takeReportAction(HttpServletRequest req, @RequestBody Map<String, Object> body) {
+        AdminUser actor = authenticateAdmin(req);
+        if (actor == null) return forbidden();
+
+        Long reportId = getLong(body, "reportId");
+        String action = getString(body, "action");
+        String adminNote = getString(body, "adminNote");
+        if (reportId == null || action == null || action.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "reportId and action are required."));
+        }
+        UserReport report = reportRepo.findById(reportId).orElse(null);
+        if (report == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "Report not found."));
+        }
+        String norm = action.trim().toUpperCase();
+        User reported = userRepo.findById(report.getReportedUserId()).orElse(null);
+        if (reported != null) {
+            switch (norm) {
+                case "BAN" -> {
+                    reported.setStatus("BANNED");
+                    userRepo.save(reported);
+                    wsHandler.kickUser(reported.getId(), adminNote);
+                }
+                case "SET_PENDING" -> {
+                    reported.setStatus("PENDING");
+                    userRepo.save(reported);
+                }
+                case "ACTIVATE" -> {
+                    reported.setStatus("ACTIVE");
+                    userRepo.save(reported);
+                }
+                default -> {}
+            }
+        }
+        report.setAdminAction(norm);
+        report.setAdminNote(adminNote);
+        report.setStatus("DISMISS".equals(norm) ? "DISMISSED" : "ACTION_TAKEN");
+        report.setResolvedAt(LocalDateTime.now());
+        reportRepo.save(report);
+
+        return ResponseEntity.ok(Map.of(
+                "ok", true,
+                "reportId", report.getId(),
+                "status", report.getStatus(),
+                "adminAction", norm
         ));
     }
 

@@ -45,6 +45,7 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     private final FcmService fcmService;
     private final GroupService groupService;
     private final com.softmax.convo.service.WorkspaceService workspaceService;
+    private final com.softmax.convo.repository.UserRepository userRepository;
 
     public ChatWebSocketHandler(
             ObjectMapper mapper,
@@ -52,7 +53,8 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             LastSeenService lastSeenService,
             FcmService fcmService,
             GroupService groupService,
-            com.softmax.convo.service.WorkspaceService workspaceService
+            com.softmax.convo.service.WorkspaceService workspaceService,
+            com.softmax.convo.repository.UserRepository userRepository
     ) {
         this.mapper = mapper;
         this.tempService = tempService;
@@ -60,6 +62,75 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         this.fcmService = fcmService;
         this.groupService = groupService;
         this.workspaceService = workspaceService;
+        this.userRepository = userRepository;
+    }
+
+    /** Returns live snapshot of all connected foreground & background WS sessions. */
+    public static List<Map<String, Object>> getActiveSessionsSnapshot() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        ONLINE_USERS.forEach((uid, s) -> {
+            if (s != null && s.isOpen()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("userId", uid);
+                m.put("mode", "foreground");
+                m.put("sessionId", s.getId());
+                list.add(m);
+            }
+        });
+        BG_SESSIONS.forEach((uid, s) -> {
+            if (s != null && s.isOpen()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("userId", uid);
+                m.put("mode", "background");
+                m.put("sessionId", s.getId());
+                list.add(m);
+            }
+        });
+        return list;
+    }
+
+    public static Set<Long> getOnlineForegroundUserIds() {
+        Set<Long> ids = new LinkedHashSet<>();
+        ONLINE_USERS.forEach((uid, s) -> {
+            if (s != null && s.isOpen()) ids.add(uid);
+        });
+        return ids;
+    }
+
+    public static int getOnlineForegroundCount() {
+        int count = 0;
+        for (WebSocketSession s : ONLINE_USERS.values()) {
+            if (s != null && s.isOpen()) count++;
+        }
+        return count;
+    }
+
+    public static int getBackgroundSessionCount() {
+        int count = 0;
+        for (WebSocketSession s : BG_SESSIONS.values()) {
+            if (s != null && s.isOpen()) count++;
+        }
+        return count;
+    }
+
+    /** Immediately disconnects a user's live sockets (e.g. when banned by Admin). */
+    public void kickUser(Long userId, String reason) {
+        if (userId == null) return;
+        WebSocketSession fg = ONLINE_USERS.remove(userId);
+        if (fg != null && fg.isOpen()) {
+            try {
+                sendSafe(fg, toJson(new WsPayload("ACCOUNT_STATUS", Map.of(
+                        "status", "BANNED",
+                        "reason", reason == null ? "Your account has been banned." : reason
+                ))));
+            } catch (Exception ignored) {
+            }
+            closeQuietly(fg, CloseStatus.POLICY_VIOLATION);
+        }
+        WebSocketSession bg = BG_SESSIONS.remove(userId);
+        if (bg != null && bg.isOpen()) {
+            closeQuietly(bg, CloseStatus.POLICY_VIOLATION);
+        }
     }
 
     @PreDestroy
@@ -74,6 +145,22 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         if (userId == null) {
             closeQuietly(session, CloseStatus.BAD_DATA);
             return;
+        }
+
+        // Reject banned users immediately on WebSocket connect.
+        if (userId > 0) {
+            var userOpt = userRepository.findById(userId);
+            if (userOpt.isPresent() && "BANNED".equalsIgnoreCase(userOpt.get().getStatus())) {
+                try {
+                    sendSafe(session, toJson(new WsPayload("ACCOUNT_STATUS", Map.of(
+                            "status", "BANNED",
+                            "reason", "Your account has been banned by an administrator."
+                    ))));
+                } catch (Exception ignored) {
+                }
+                closeQuietly(session, CloseStatus.POLICY_VIOLATION);
+                return;
+            }
         }
 
         boolean isBg = isBackgroundSession(session);

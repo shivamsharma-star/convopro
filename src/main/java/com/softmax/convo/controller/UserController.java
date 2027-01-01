@@ -2,10 +2,13 @@ package com.softmax.convo.controller;
 
 import com.softmax.convo.model.User;
 import com.softmax.convo.service.UserService;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 @RestController
@@ -13,6 +16,7 @@ import java.util.Optional;
 public class UserController {
 
     private final UserService userService;
+    private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
 
     public UserController(UserService userService) {
         this.userService = userService;
@@ -51,8 +55,69 @@ public class UserController {
         if (incoming.getSearchable() == null) {
             incoming.setSearchable(true);
         }
+        if (incoming.getStatus() == null || incoming.getStatus().isBlank()) {
+            incoming.setStatus("ACTIVE");
+        }
         incoming.setIsVerified(false);
         return userService.save(incoming);
+    }
+
+    // ---------------- Hidden Chats Secret Password (stored in `users` table as BCrypt hash) ----------------
+
+    @PostMapping("/{id:\\d+}/hidden-password/set")
+    public ResponseEntity<?> setHiddenPassword(
+            @PathVariable Long id,
+            @RequestBody Map<String, Object> body
+    ) {
+        User user = userService.findById(id).orElse(null);
+        if (user == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "User not found."));
+        }
+        String newPassword = body.get("newPassword") != null
+                ? body.get("newPassword").toString().trim()
+                : (body.get("password") != null ? body.get("password").toString().trim() : "");
+        if (newPassword.length() < 2) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Password must be at least 2 characters."));
+        }
+        String existingHash = user.getHiddenChatPasswordHash();
+        if (existingHash != null && !existingHash.isBlank()) {
+            String current = body.get("currentPassword") == null ? "" : body.get("currentPassword").toString().trim();
+            if (current.isEmpty() || !passwordEncoder.matches(current, existingHash)) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Current password is incorrect."));
+            }
+        }
+        user.setHiddenChatPasswordHash(passwordEncoder.encode(newPassword));
+        userService.save(user);
+        return ResponseEntity.ok(Map.of("ok", true, "hasHiddenPassword", true));
+    }
+
+    @PostMapping("/{id:\\d+}/hidden-password/verify")
+    public ResponseEntity<?> verifyHiddenPassword(
+            @PathVariable Long id,
+            @RequestBody Map<String, Object> body
+    ) {
+        User user = userService.findById(id).orElse(null);
+        if (user == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "User not found."));
+        }
+        String hash = user.getHiddenChatPasswordHash();
+        if (hash == null || hash.isBlank()) {
+            return ResponseEntity.ok(Map.of("valid", false, "hasHiddenPassword", false));
+        }
+        String password = body.get("password") == null ? "" : body.get("password").toString().trim();
+        boolean valid = !password.isEmpty() && passwordEncoder.matches(password, hash);
+        return ResponseEntity.ok(Map.of("valid", valid, "hasHiddenPassword", true));
+    }
+
+    @PostMapping("/{id:\\d+}/hidden-password/reset")
+    public ResponseEntity<?> resetHiddenPassword(@PathVariable Long id) {
+        User user = userService.findById(id).orElse(null);
+        if (user == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "User not found."));
+        }
+        user.setHiddenChatPasswordHash(null);
+        userService.save(user);
+        return ResponseEntity.ok(Map.of("ok", true, "hasHiddenPassword", false));
     }
 
     // Fetch single user profile by numeric ID (always returns latest DP, Convo ID, bio — even if searchable=false)

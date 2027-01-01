@@ -63,7 +63,8 @@ public class SecurityConfig {
                         // Allowed Flutter app REST endpoints (method + exact path locked)
                         .requestMatchers(HttpMethod.POST, "/auth/firebase-login", "/auth/logout").permitAll()
                         .requestMatchers(HttpMethod.POST, "/devices/register", "/devices/deactivate").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/users").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/users", "/users/{id:\\d+}/hidden-password/set", "/users/{id:\\d+}/hidden-password/verify", "/users/{id:\\d+}/hidden-password/reset").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/reports").permitAll()
                         .requestMatchers(HttpMethod.POST, "/messages/ack-delivered", "/messages/ack-seen-notification", "/messages/send").permitAll()
                         .requestMatchers(HttpMethod.GET, "/users/check-username", "/users/check-email", "/users/search", "/users/batch", "/users/{id:\\d+}").permitAll()
 
