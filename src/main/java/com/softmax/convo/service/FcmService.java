@@ -12,13 +12,16 @@ import org.springframework.stereotype.Service;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public class FcmService {
 
     private static final Logger log = LoggerFactory.getLogger(FcmService.class);
+    private static final long CALL_PUSH_DEDUP_MS = 30_000L;
 
     private final UserDeviceService userDeviceService;
+    private final ConcurrentHashMap<String, Long> recentCallOfferPushMs = new ConcurrentHashMap<>();
 
     public FcmService(UserDeviceService userDeviceService) {
         this.userDeviceService = userDeviceService;
@@ -64,10 +67,26 @@ public class FcmService {
 
         // ================= CALLING EVENTS =================
         if (isCallAction(action)) {
-            for (UserDevice device : devices) {
-                if (action == WsActionType.CALL_OFFER) {
-                    String callId = getString(payload, "callId");
-                    String callType = getString(payload, "callType");
+            if (action == WsActionType.CALL_OFFER) {
+                String callId = getString(payload, "callId");
+                String callType = getString(payload, "callType");
+                long now = System.currentTimeMillis();
+                // Prune expired dedup keys occasionally.
+                recentCallOfferPushMs.entrySet().removeIf(e -> now - e.getValue() > CALL_PUSH_DEDUP_MS);
+                // Prevent the caller's 4-second SDP retry loop from blasting repeated
+                // FCM INCOMING_CALL pushes (which caused repeated ringing during calls!).
+                if (callId != null && !callId.isBlank()) {
+                    Long prev = recentCallOfferPushMs.putIfAbsent(callId, now);
+                    if (prev != null && (now - prev) < CALL_PUSH_DEDUP_MS) {
+                        return;
+                    }
+                }
+                // If receiver already has a live foreground WebSocket, WS delivers CALL_OFFER
+                // immediately — don't fire a competing outside FCM call notification!
+                if (receiverOnline) {
+                    return;
+                }
+                for (UserDevice device : devices) {
                     sendCallIncoming(
                             device.getFcmToken(),
                             senderName,
@@ -81,7 +100,21 @@ public class FcmService {
                             callType != null ? callType : "audio",
                             callId
                     );
-                } else if (action == WsActionType.CALL_MISSED && !receiverOnline) {
+                }
+                return;
+            }
+            if (action == WsActionType.CALL_ENDED
+                    || action == WsActionType.CALL_REJECTED
+                    || action == WsActionType.CALL_MISSED
+                    || action == WsActionType.CALL_BUSY
+                    || action == WsActionType.CALL_ACCEPTED) {
+                String callId = getString(payload, "callId");
+                if (callId != null && !callId.isBlank()) {
+                    recentCallOfferPushMs.remove(callId);
+                }
+            }
+            for (UserDevice device : devices) {
+                if (action == WsActionType.CALL_MISSED && !receiverOnline) {
                     sendSyncPush(
                             device,
                             action.name(),
