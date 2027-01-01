@@ -22,6 +22,7 @@ import {
   Wifi,
 } from "lucide-react";
 import { API_BASE_URL, FALLBACK_PACKS } from "@/lib/config";
+import { GoogleSignInButton, useGoogleAuth } from "@/components/GoogleAuthContext";
 
 interface AdminSession {
   userId: number;
@@ -149,8 +150,8 @@ interface GraphPoint {
 type AdminTab = "live" | "reports" | "users" | "admins";
 
 export default function AdminPanelPage() {
-  const [convoId, setConvoId] = useState("");
-  const [credential, setCredential] = useState("");
+  const { user: gUser, isAdmin, hasHiddenPassword, checkingAdmin, signOut } = useGoogleAuth();
+  const [secretPassword, setSecretPassword] = useState("");
   const [session, setSession] = useState<AdminSession | null>(null);
   const [tab, setTab] = useState<AdminTab>("live");
 
@@ -270,20 +271,20 @@ export default function AdminPanelPage() {
     };
   }, [session, autoRefresh, tab, fetchLive]);
 
-  async function loginAdmin(e: React.FormEvent) {
+  async function unlockAdminDashboard(e: React.FormEvent) {
     e.preventDefault();
+    if (!gUser) return;
     setLoading(true);
     setError(null);
     setNotice(null);
     try {
-      const payload: Record<string, string> = { convoId: convoId.trim() };
-      if (credential.includes("@")) payload.email = credential.trim();
-      else payload.userUuid = credential.trim();
-
       const res = await fetch(`${API_BASE_URL}/admin/verify`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          googleCredential: gUser.credential,
+          secretPassword: secretPassword.trim(),
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Access denied.");
@@ -294,6 +295,7 @@ export default function AdminPanelPage() {
         fullName: data.fullName,
         role: data.role,
       };
+      setSecretPassword("");
       setSession(s);
       await Promise.all([fetchOverview(s), fetchLive(s), fetchReports(s), fetchUsers(s)]);
     } catch (err: any) {
@@ -443,47 +445,74 @@ export default function AdminPanelPage() {
             <Shield className="h-6 w-6 text-rose-400" />
           </div>
           <h1 className="text-2xl font-black text-white">Convo Admin Panel</h1>
-          <p className="mt-1.5 text-xs text-zinc-400">
-            Restricted to verified admins listed in the database admin table.
-          </p>
 
-          <form onSubmit={loginAdmin} className="mt-6 space-y-4">
-            <div>
-              <label className="text-xs font-bold text-zinc-300">Convo ID</label>
-              <input
-                required
-                value={convoId}
-                onChange={(e) => setConvoId(e.target.value)}
-                placeholder="your_convo_id"
-                className="mt-1.5 w-full rounded-xl border border-white/15 bg-obsidian-900 px-3.5 py-2.5 text-sm text-white outline-none focus:border-crimson-500"
-              />
-            </div>
-            <div>
-              <label className="text-xs font-bold text-zinc-300">Account Email or User UUID</label>
-              <input
-                required
-                type="password"
-                value={credential}
-                onChange={(e) => setCredential(e.target.value)}
-                placeholder="Verified email or UUID"
-                className="mt-1.5 w-full rounded-xl border border-white/15 bg-obsidian-900 px-3.5 py-2.5 text-sm text-white outline-none focus:border-crimson-500"
-              />
-            </div>
-
-            {error && (
-              <p className="rounded-xl bg-rose-500/15 px-3 py-2 text-xs font-bold text-rose-300">
-                {error}
+          {!gUser ? (
+            <div className="mt-4 space-y-5">
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                Sign in with your authorized Google account (or use Google One-Tap).
+                Only accounts listed in <span className="font-mono text-zinc-200">convo_admins</span> can proceed.
               </p>
-            )}
+              <div className="flex justify-center pt-1">
+                <GoogleSignInButton />
+              </div>
+            </div>
+          ) : checkingAdmin ? (
+            <p className="mt-5 text-xs font-bold text-zinc-300">
+              Verifying admin permissions for {gUser.email}...
+            </p>
+          ) : !isAdmin ? (
+            <div className="mt-5 space-y-4">
+              <p className="rounded-xl bg-rose-500/15 px-3.5 py-3 text-xs font-bold text-rose-300">
+                Access denied. {gUser.email} is not listed as a Convo Admin.
+              </p>
+              <button
+                onClick={signOut}
+                className="w-full rounded-xl bg-white/10 py-2.5 text-xs font-bold text-white hover:bg-white/20 transition"
+              >
+                Sign out &amp; try another account
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={unlockAdminDashboard} className="mt-5 space-y-4">
+              <p className="text-xs text-zinc-300">
+                Signed in as <span className="font-bold text-white">{gUser.email}</span>.
+                Enter your <span className="font-bold text-rose-300">secret chat-lock password</span> (from Convo Hide Chat) to unlock the Admin Dashboard.
+              </p>
+              {!hasHiddenPassword && (
+                <p className="rounded-xl bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200">
+                  Tip: No chat-lock password is set for this account yet. Set it inside the Convo mobile app (Hide Chat) first.
+                </p>
+              )}
+              <div>
+                <label className="text-xs font-bold text-zinc-300">
+                  Secret Chat-Lock Password
+                </label>
+                <input
+                  required
+                  type="password"
+                  autoFocus
+                  value={secretPassword}
+                  onChange={(e) => setSecretPassword(e.target.value)}
+                  placeholder="Enter your hidden chat password"
+                  className="mt-1.5 w-full rounded-xl border border-white/15 bg-obsidian-900 px-3.5 py-2.5 text-sm text-white outline-none focus:border-crimson-500"
+                />
+              </div>
 
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full rounded-xl bg-crimson-600 py-3 text-sm font-extrabold text-white hover:bg-crimson-500 transition disabled:opacity-50"
-            >
-              {loading ? "Verifying..." : "Sign In as Admin"}
-            </button>
-          </form>
+              {error && (
+                <p className="rounded-xl bg-rose-500/15 px-3 py-2 text-xs font-bold text-rose-300">
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full rounded-xl bg-crimson-600 py-3 text-sm font-extrabold text-white hover:bg-crimson-500 transition disabled:opacity-50"
+              >
+                {loading ? "Verifying..." : "Unlock Admin Dashboard"}
+              </button>
+            </form>
+          )}
         </div>
       </div>
     );

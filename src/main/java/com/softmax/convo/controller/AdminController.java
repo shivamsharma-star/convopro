@@ -20,9 +20,16 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.transaction.Transactional;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 
 import java.lang.management.ManagementFactory;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -46,6 +53,8 @@ public class AdminController {
     private final DeveloperApiService devService;
     private final ChatWebSocketHandler wsHandler;
     private final ObjectMapper mapper;
+    private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+    private final HttpClient httpClient = HttpClient.newHttpClient();
 
     public AdminController(
             AdminUserRepository adminRepo,
@@ -73,32 +82,116 @@ public class AdminController {
         this.mapper = mapper;
     }
 
+    /** Verifies a Google One-Tap / Sign-In ID token server-side via Google tokeninfo. */
+    private String verifyGoogleTokenAndGetEmail(String idToken) {
+        if (idToken == null || idToken.isBlank()) return null;
+        try {
+            String encoded = URLEncoder.encode(idToken.trim(), StandardCharsets.UTF_8);
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create("https://oauth2.googleapis.com/tokeninfo?id_token=" + encoded))
+                    .GET()
+                    .build();
+            HttpResponse<String> res = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            if (res.statusCode() != 200) return null;
+            Map<?, ?> json = mapper.readValue(res.body(), Map.class);
+            Object emailObj = json.get("email");
+            Object verifiedObj = json.get("email_verified");
+            if (emailObj == null) return null;
+            if (verifiedObj != null && !"true".equalsIgnoreCase(verifiedObj.toString())) return null;
+            return emailObj.toString().trim().toLowerCase();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     /**
-     * Verifies if the given Convo account is listed in `convo_admins` (FK to `users.id`).
+     * Lightweight check called by `convo-web` right after Google Sign-In / One-Tap
+     * so the "Admin" button ONLY shows for verified `convo_admins` members!
+     */
+    @PostMapping("/check")
+    public ResponseEntity<?> checkAdmin(@RequestBody Map<String, Object> body) {
+        String googleCredential = getString(body, "googleCredential");
+        String email = null;
+        if (googleCredential != null && !googleCredential.isBlank()) {
+            email = verifyGoogleTokenAndGetEmail(googleCredential);
+        }
+        if (email == null || email.isBlank()) {
+            return ResponseEntity.ok(Map.of("isAdmin", false));
+        }
+        User u = userRepo.findByEmailIgnoreCase(email).orElse(null);
+        if (u == null) {
+            return ResponseEntity.ok(Map.of("isAdmin", false));
+        }
+        Optional<AdminUser> adminOpt = adminRepo.findByUser_Id(u.getId());
+        if (adminOpt.isEmpty()) {
+            return ResponseEntity.ok(Map.of("isAdmin", false));
+        }
+        AdminUser admin = adminOpt.get();
+        return ResponseEntity.ok(Map.of(
+                "isAdmin", true,
+                "role", admin.getRole(),
+                "convoId", u.getUsername(),
+                "fullName", u.getFullName() == null ? u.getUsername() : u.getFullName(),
+                "email", u.getEmail(),
+                "hasHiddenPassword", u.isHasHiddenPassword()
+        ));
+    }
+
+    /**
+     * Verifies BOTH:
+     * 1. Verified Google Sign-In / One-Tap account (or Convo UUID/email) listed in `convo_admins`
+     * 2. The exact chat-lock secret password stored in `users.hidden_chat_password_hash`!
      */
     @PostMapping("/verify")
     public ResponseEntity<?> verify(@RequestBody Map<String, Object> body) {
+        String googleCredential = getString(body, "googleCredential");
         String convoId = getString(body, "convoId");
         String userUuid = getString(body, "userUuid");
         String email = getString(body, "email");
+        String secretPassword = getString(body, "secretPassword");
 
-        User u = devService.resolveUser(getLong(body, "userId"), convoId);
-        if (u == null && email != null && !email.isBlank()) {
-            u = userRepo.findByEmailIgnoreCase(email.trim()).orElse(null);
+        User u = null;
+        boolean identityVerified = false;
+
+        if (googleCredential != null && !googleCredential.isBlank()) {
+            String verifiedGoogleEmail = verifyGoogleTokenAndGetEmail(googleCredential);
+            if (verifiedGoogleEmail == null || verifiedGoogleEmail.isBlank()) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Invalid or expired Google sign-in token. Please sign in again."));
+            }
+            u = userRepo.findByEmailIgnoreCase(verifiedGoogleEmail).orElse(null);
+            identityVerified = (u != null);
+        } else {
+            u = devService.resolveUser(getLong(body, "userId"), convoId);
+            if (u == null && email != null && !email.isBlank()) {
+                u = userRepo.findByEmailIgnoreCase(email.trim()).orElse(null);
+            }
+            if (u != null) {
+                identityVerified = (userUuid != null && !userUuid.isBlank() && userUuid.trim().equals(u.getUserUuid()))
+                        || (email != null && !email.isBlank() && email.trim().equalsIgnoreCase(u.getEmail()));
+            }
         }
-        if (u == null) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Admin account not found."));
-        }
-        // Require userUuid or matching email to prove identity (never username alone).
-        boolean matched = (userUuid != null && !userUuid.isBlank() && userUuid.trim().equals(u.getUserUuid()))
-                || (email != null && !email.isBlank() && email.trim().equalsIgnoreCase(u.getEmail()));
-        if (!matched) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Invalid admin credentials."));
+
+        if (u == null || !identityVerified) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Admin account not found or invalid credentials."));
         }
 
         Optional<AdminUser> adminOpt = adminRepo.findByUser_Id(u.getId());
         if (adminOpt.isEmpty()) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Access denied. User is not in convo_admins."));
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Access denied. This account is not in convo_admins."));
+        }
+
+        // Require the exact secret chat-lock password from `users.hidden_chat_password_hash`!
+        String lockHash = u.getHiddenChatPasswordHash();
+        if (lockHash == null || lockHash.isBlank()) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                    "error", "No secret chat-lock password is set for this account yet. Set your Hidden Chat password in the Convo mobile app first, then enter it here."
+            ));
+        }
+        if (secretPassword == null || secretPassword.trim().isEmpty()
+                || !passwordEncoder.matches(secretPassword.trim(), lockHash)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                    "error", "Incorrect secret chat-lock password."
+            ));
         }
 
         AdminUser admin = adminOpt.get();
@@ -108,6 +201,7 @@ public class AdminController {
                 "userId", u.getId(),
                 "userUuid", u.getUserUuid(),
                 "convoId", u.getUsername(),
+                "email", u.getEmail(),
                 "fullName", u.getFullName() == null ? u.getUsername() : u.getFullName(),
                 "role", admin.getRole()
         ));
